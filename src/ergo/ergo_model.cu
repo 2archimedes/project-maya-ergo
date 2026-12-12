@@ -21,6 +21,8 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <atomic>
+#include <thread>
 #include <chrono>
 #include <cmath>
 #include <cstdlib>
@@ -132,6 +134,7 @@ struct Layer {
     std::vector<Src> src;
     std::vector<int> res_slot;     // expert -> its slot in the resident region (-1: none)
     std::vector<int> res_ids;      // slot -> expert
+    std::vector<uint8_t*> host_blob;   // expert -> its assembled blob in the pinned pool (nullptr: from the files)
     uint8_t* res_base = nullptr;
 };
 
@@ -241,6 +244,7 @@ struct Model::Impl {
     int last_done = 0;
     int chunk_run = 0;
     std::vector<std::string> info, vram;
+    uint8_t* pool = nullptr;   // the pinned pool of the experts not in VRAM
     std::string tkey, tfile;
     size_t up_bytes = 0;
 
@@ -265,6 +269,10 @@ struct Model::Impl {
             if (d.blas) cublasDestroy(d.blas);
             if (d.hop) cudaEventDestroy(d.hop);
             if (d.s) cudaStreamDestroy(d.s);
+        }
+        if (pool) {
+            cudaSetDevice(D.empty() ? 0 : D[0].id);
+            cudaFreeHost(pool);
         }
     }
 
@@ -600,6 +608,83 @@ struct Model::Impl {
                 cudaEventDestroy(ev[b]);
             }
         }
+        // the pinned pool (as maya-mm3's): the experts not in VRAM assembled once in pinned RAM - a staging copy is then
+        // one DMA - as many as the RAM this process can still get holds beside a headroom (a tenth of the RAM, 4-16 GB),
+        // spread over the layers (rank r of every layer before rank r+1); the rest read from the model's mapped files.
+        // A pool the OS will not pin whole is tried at three quarters of the size, down to an eighth.  --no-pin-pool: none
+        if (o.pin_pool) {
+            std::vector<std::pair<int, int>> cand;   // (layer, expert)
+            std::vector<std::vector<int>> miss(L.size());
+            size_t total = 0, most = 0;
+            for (size_t li = 0; li < L.size(); ++li) {
+                if (!L[li].moe) continue;
+                for (int e = 0; e < g.n_exp; ++e)
+                    if (L[li].res_slot[(size_t) e] < 0) {
+                        miss[li].push_back(e);
+                        total += L[li].blob;
+                    }
+                most = std::max(most, miss[li].size());
+            }
+            for (size_t r = 0; r < most; ++r)
+                for (size_t li = 0; li < L.size(); ++li)
+                    if (r < miss[li].size()) cand.push_back({(int) li, miss[li][r]});
+            const double tram = (double) os::ram_total();
+            const double head = tram > 0 ? std::min(16.0, std::max(4.0, tram / 10.0 / (1u << 30))) * (1u << 30)
+                                         : 8.0 * (1u << 30);
+            const double avail = (double) os::ram_avail();   // (the page cache counts: the mapped files can be read again)
+            const double budget = avail > 0 ? avail - head : (double) total;
+            size_t want = 0, nw = 0;
+            for (; nw < cand.size(); ++nw) {
+                const size_t b = L[(size_t) cand[nw].first].blob;
+                if ((double) (want + b) > budget) break;
+                want += b;
+            }
+            CK(cudaSetDevice(D[0].id));
+            while (want > 0 && cudaHostAlloc((void**) &pool, want, cudaHostAllocPortable) != cudaSuccess) {
+                pool = nullptr;
+                cudaGetLastError();
+                const size_t next = want / 4 * 3;
+                if (next < total / 8) {
+                    want = 0;
+                    break;
+                }
+                while (nw > 0 && want > next) want -= L[(size_t) cand[--nw].first].blob;
+            }
+            if (want == 0 || pool == nullptr) {
+                pool = nullptr;
+                if (total > 0)
+                    info.push_back("pinned pool: none - " + std::to_string(total >> 30) + " GB of experts outside VRAM, " +
+                                   std::to_string((long long) std::max(0.0, budget / (1u << 30))) +
+                                   " GB of RAM to spare: staged from the model's files");
+            } else {
+                const double tp = now();
+                for (Layer& l : L)
+                    if (l.moe) l.host_blob.assign((size_t) g.n_exp, nullptr);
+                size_t off = 0;
+                for (size_t i = 0; i < nw; ++i) {
+                    Layer& l = L[(size_t) cand[i].first];
+                    l.host_blob[(size_t) cand[i].second] = pool + off;
+                    off += l.blob;
+                }
+                std::atomic<size_t> next{0};
+                std::vector<std::thread> th;
+                const unsigned nt = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
+                for (unsigned t = 0; t < nt; ++t)
+                    th.emplace_back([&] {
+                        for (size_t i; (i = next.fetch_add(1)) < nw;) {
+                            const Layer& l = L[(size_t) cand[i].first];
+                            assemble(l, cand[i].second, l.host_blob[(size_t) cand[i].second]);
+                        }
+                    });
+                for (auto& t : th) t.join();
+                st.pinned_gb = (double) want / (1u << 30);
+                st.pooled = (long) nw;
+                info.push_back("pinned pool: " + std::to_string(nw) + " of the " + std::to_string(cand.size()) +
+                               " experts outside VRAM (" + std::to_string(want >> 30) + " of " +
+                               std::to_string(total >> 30) + " GB, " + std::to_string((int) (now() - tp)) +
+                               " s)" + (nw < cand.size() ? ", the rest from the model's files" : ""));
+            }
+        }
         // peer access where the GPUs have it (the forward's hops)
         for (Dev& a : D)
             for (Dev& b : D) {
@@ -633,7 +718,7 @@ struct Model::Impl {
         info.push_back("experts: " + std::to_string(st.resident) + " of " +
                        std::to_string(g.n_exp * (int) std::count(g.moe.begin(), g.moe.end(), 1)) + " in VRAM (" +
                        std::to_string((int) st.vram_gb) + " of " + std::to_string((int) st.all_gb) +
-                       " GB), the rest staged from the model's files");
+                       " GB), the rest staged (pinned pool, else the model's files)");
         info.push_back("KV cache: BF16, " + std::to_string(kvpos * g.n_layers / 1024) + " KB a position, context " +
                        std::to_string(o.max_ctx));
         st.load_s = now() - t0;
@@ -664,6 +749,12 @@ struct Model::Impl {
     }
 
     bool stage(const Layer& l, Dev& d, int e, int s, std::string& err) {
+        if (!l.host_blob.empty() && l.host_blob[(size_t) e] != nullptr) {   // from the pinned pool: one DMA
+            CK(cudaMemcpyAsync(d.stg + (size_t) s * d.slot_bytes, l.host_blob[(size_t) e], l.blob,
+                               cudaMemcpyHostToDevice, d.s));
+            ++st.staged;
+            return true;
+        }
         CK(cudaStreamSynchronize(d.s));   // (the pinned blob is free)
         assemble(l, e, d.pin);
         CK(cudaMemcpyAsync(d.stg + (size_t) s * d.slot_bytes, d.pin, l.blob, cudaMemcpyHostToDevice, d.s));
