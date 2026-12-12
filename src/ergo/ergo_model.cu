@@ -1,0 +1,1035 @@
+// src/ergo/ergo_model.cu - maya-ergo's model: Amazon Ergo (llama.cpp's `ergo` GGUF, tools/ergo/pack_gguf.py) behind
+// maya-mm3's Model interface (src/mm3/mm3_model.hpp), so mm3_main.cpp - the engine protocol, --serve, the test modes -
+// runs it as it is.
+//
+// v1: the prompt path only, for every forward (a token too): one conversation, no DSpark draft, no CPU lane, no
+// tensor parallel, no vision.  A layer, as llama.cpp's src/models/ergo.cpp:
+//   x = rms(h) w_attn;  q, k, v = x Wq, x Wk, x Wv (the GGUF's attn_qkv, split by rows in the pack)
+//   per-head RMSNorm of q, k;  RoPE (NORM: adjacent pairs) on the sliding-window layers, none on the full ones
+//   attention (causal; window 512 on the sliding layers) -> o = attn Wo
+//   h1 = rms(o) w_post_attn + h * attn_resid_scale
+//   x = rms(h1) w_ffn;  layer 0: relu^2 MLP;  else sigmoid router + bias -> top 8, renormalised, x 2.828; each routed
+//   expert relu^2(x Wup) Wdown, rms-normed with its own row of ffn_post_exp_norm, weighted, summed; + the shared
+//   expert relu^2 MLP rms-normed (ffn_post_shexp_norm)
+//   h2 = rms(ffn) w_post_ffw + h1 * ffn_resid_scale
+// The routed experts run on maya-mm3's GGUF set kernels (ds4_iq): Ergo has no gate matrix, so each expert's blob is
+// up | down with the gate role pointing at up, and limit -1 selects relu(g) relu(u) = relu(u)^2 there (ds4_iq.cu's
+// swigluoai).  Experts that do not fit in VRAM are staged through each GPU's slots a chunk at a time.
+#include "../mm3/mm3_model.hpp"
+
+#include <cublas_v2.h>
+#include <cuda_runtime.h>
+
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdlib>
+#include <cstring>
+#include <fstream>
+#include <memory>
+#include <sstream>
+#include <string>
+#include <vector>
+
+#include "../mm3/mm3_cands.hpp"
+#include "../mm3/mm3_env.hpp"
+#include "../mm3/mm3_exl3.hpp"
+#include "../mm3/mm3_gguf.cuh"
+#include "../mm3/mm3_gguf_host.hpp"
+#include "../mm3/mm3_kernels.cuh"
+#include "../mm3/mm3_os.hpp"
+#include "../mm3/mm3_pack.hpp"
+#include "../mm3/mm3_tp.hpp"
+#include "ergo_kernels.cuh"
+
+namespace mm3 {
+namespace x3 = strata::mm3::exl3;
+namespace ek = ::ergo::k;
+
+#define CK(call)                                                                       \
+    do {                                                                               \
+        const cudaError_t e_ = (call);                                                 \
+        if (e_ != cudaSuccess) {                                                       \
+            err = std::string(#call) + ": " + cudaGetErrorString(e_);                  \
+            return false;                                                              \
+        }                                                                              \
+    } while (0)
+#define CB(call)                                                                       \
+    do {                                                                               \
+        const cublasStatus_t b_ = (call);                                              \
+        if (b_ != CUBLAS_STATUS_SUCCESS) {                                             \
+            err = std::string(#call) + ": cublas status " + std::to_string((int) b_);  \
+            return false;                                                              \
+        }                                                                              \
+    } while (0)
+
+namespace {
+
+constexpr size_t kAlign = 256;
+constexpr int kHeadRows = 32;   // the output head's rows a GEMM
+constexpr int kMvRows = 16;     // a forward of this many tokens or fewer: the dense matrices on the GEMV (mv)
+constexpr int kMvMaxK = 16384;  // (mm3_gguf.cu's kMaxQK: a GEMV's inputs at most)
+size_t up(size_t n) { return (n + kAlign - 1) / kAlign * kAlign; }
+double now() { return std::chrono::duration<double>(std::chrono::steady_clock::now().time_since_epoch()).count(); }
+
+struct Geo {
+    int dim = 0, n_layers = 0, n_head = 0, n_kv = 0, hd = 0, vocab = 0, n_exp = 0, k_exp = 0, ff = 0, ff_dense = 0,
+        ff_shared = 0, window = 0, bos = 0, eos = 0;
+    float theta = 0, eps = 0, scale = 1;
+    std::vector<int> moe, swa;
+    bool read(const Pack& p, std::string& err) {
+        auto no = [&](const std::string& why) {
+            err = "ergo pack: " + why;
+            return false;
+        };
+        if (p.str("arch") != "ergo") return no("not an Ergo pack (tools/ergo/pack_gguf.py writes one: arch ergo)");
+        dim = (int) p.num("hidden_size");
+        n_layers = (int) p.num("num_hidden_layers");
+        n_head = (int) p.num("num_attention_heads");
+        n_kv = (int) p.num("num_key_value_heads");
+        hd = (int) p.num("head_dim");
+        vocab = (int) p.num("vocab_size");
+        n_exp = (int) p.num("num_local_experts");
+        k_exp = (int) p.num("num_experts_per_tok");
+        ff = (int) p.num("intermediate_size");
+        ff_dense = (int) p.num("dense_intermediate_size");
+        ff_shared = (int) p.num("shared_intermediate_size");
+        window = (int) p.num("sliding_window");
+        theta = (float) p.num("rope_theta");
+        eps = (float) p.num("rms_norm_eps");
+        scale = (float) p.num("routed_scaling_factor", 1.0);
+        bos = (int) p.num("bos_token_id");
+        eos = (int) p.num("eos_token_id");
+        moe = p.ints("moe_layer_freq");
+        swa = p.ints("sliding_window_pattern");
+        if (hd != 128 || (int) p.num("value_head_dim", hd) != hd) return no("head_dim 128 only");
+        if (n_kv <= 0 || n_head % n_kv != 0) return no("query heads not a multiple of the KV heads");
+        if ((int) moe.size() != n_layers || (int) swa.size() != n_layers) return no("layer lists not of num_hidden_layers");
+        if (k_exp < 1 || k_exp > 8 || n_exp < k_exp || n_exp > 256) return no("experts: top 1..8 of at most 256");
+        if (p.num("expert_gating_func", 2) != 2) return no("expert_gating_func not sigmoid (2)");
+        if (p.num("expert_weights_norm", 1) == 0) return no("expert_weights_norm 0 (unnormalised weights) not covered");
+        if (p.str("rope_type", "norm") != "norm") return no("rope_type not norm");
+        if (p.str("format") != "gguf") return no("format not gguf");
+        return true;
+    }
+};
+
+struct Src {
+    const uint8_t* up = nullptr;
+    const uint8_t* down = nullptr;
+};
+
+struct Layer {
+    int dev = 0;
+    bool moe = false, swa = false;
+    float *an = nullptr, *qn = nullptr, *kn = nullptr, *pan = nullptr, *ars = nullptr, *fn = nullptr, *pfn = nullptr,
+          *frs = nullptr;
+    x3::Mat q, k, v, o, up, down, su, sd;
+    float *gate = nullptr, *bias = nullptr, *pen = nullptr, *psn = nullptr;
+    uint16_t *kc = nullptr, *vc = nullptr;
+    x3::ExpertLayout lay;
+    size_t blob = 0, up_bytes = 0, down_bytes = 0;
+    std::vector<Src> src;
+    std::vector<int> res_slot;     // expert -> its slot in the resident region (-1: none)
+    std::vector<int> res_ids;      // slot -> expert
+    uint8_t* res_base = nullptr;
+};
+
+struct Dev {
+    int id = 0;
+    cudaStream_t s = nullptr;
+    cublasHandle_t blas = nullptr;
+    cudaEvent_t hop = nullptr;
+    std::vector<int> layers;
+    size_t free0 = 0;
+    uint8_t* stg = nullptr;   // the staging slots
+    size_t slot_bytes = 0;
+    int n_slots = 0;
+    std::vector<long long> slot_owner, slot_used;
+    uint8_t* pin = nullptr;   // a pinned blob for the staging copies
+    float* emb_h = nullptr;
+    int *pos_h = nullptr, *top_h = nullptr;
+    float* lg_h = nullptr;
+    float *h = nullptr, *xn = nullptr, *q = nullptr, *k = nullptr, *v = nullptr, *att = nullptr, *ao = nullptr,
+          *g = nullptr, *logit = nullptr, *w = nullptr, *y = nullptr, *sh = nullptr, *lg = nullptr;
+    uint16_t *xn16 = nullptr, *att16 = nullptr, *h16 = nullptr;
+    int *pos = nullptr, *top = nullptr, *rowidx = nullptr, *invrow = nullptr, *bounds = nullptr;
+};
+
+// a GGUF matrix onto the device as stored ([n][k] in a ggml block type)
+x3::Mat upload_gg(const Pack& pk, const std::string& name, std::vector<void*>& owned, size_t& bytes, std::string& err) {
+    x3::Mat m;
+    const Tensor* t = pk.get(name);
+    if (t == nullptr) {
+        err = name + ": missing";
+        return m;
+    }
+    const int ty = gg::type_of(t->dtype);
+    if (t->shape.size() != 2 || ty <= 0 || !gg::dense_type(ty)) {
+        err = name + ": a " + t->dtype + " tensor the GGUF kernels do not take as a matrix";
+        return m;
+    }
+    m.fmt = gg::kFmtGG;
+    m.gg_type = ty;
+    m.n = (int) t->shape[0];
+    m.k = (int) t->shape[1];
+    const size_t rb = gg::row_bytes(ty, m.k);
+    if (rb == 0 || t->bytes != rb * (size_t) m.n || m.k % 256 != 0) {
+        err = name + ": " + std::to_string(t->bytes) + " bytes for [" + std::to_string(m.n) + "][" + std::to_string(m.k) +
+              "] " + t->dtype;
+        return m;
+    }
+    m.ld = (int) rb;
+    void* d = nullptr;
+    if (cudaMalloc(&d, t->bytes) != cudaSuccess) {
+        err = name + ": out of device memory";
+        return m;
+    }
+    owned.push_back(d);
+    bytes += t->bytes;
+    if (cudaMemcpy(d, pk.data(*t), t->bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+        err = name + ": copy failed";
+        return m;
+    }
+    m.raw = d;
+    return m;
+}
+
+// an F32 tensor of n values onto the device (want > 0: exactly that many)
+float* upload_f32(const Pack& pk, const std::string& name, size_t want, std::vector<void*>& owned, size_t& bytes,
+                  std::string& err) {
+    const Tensor* t = pk.get(name);
+    if (t == nullptr) {
+        err = name + ": missing";
+        return nullptr;
+    }
+    if (t->dtype != "F32" || (want > 0 && t->bytes != want * 4)) {
+        err = name + ": " + t->dtype + " of " + std::to_string(t->bytes) + " bytes, not F32 [" + std::to_string(want) + "]";
+        return nullptr;
+    }
+    void* d = nullptr;
+    if (cudaMalloc(&d, t->bytes) != cudaSuccess) {
+        err = name + ": out of device memory";
+        return nullptr;
+    }
+    owned.push_back(d);
+    bytes += t->bytes;
+    if (cudaMemcpy(d, pk.data(*t), t->bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
+        err = name + ": copy failed";
+        return nullptr;
+    }
+    return (float*) d;
+}
+
+}  // namespace
+
+struct Model::Impl {
+    Options o;
+    Pack pk;
+    Geo g;
+    Stats st;
+    std::vector<Layer> L;
+    std::vector<Dev> D;
+    std::vector<void*> owned;
+    std::vector<int> owned_dev;
+    x3::Mat head;
+    float* norm1 = nullptr;
+    int head_dev = 0;
+    std::vector<float> inv_freq;
+    std::vector<float*> inv_dev;
+    long long fwd = 0;
+    int last_done = 0;
+    int chunk_run = 0;
+    std::vector<std::string> info, vram;
+    std::string tkey, tfile;
+    size_t up_bytes = 0;
+
+    int run_chunk() const { return chunk_run > 0 ? std::min(chunk_run, o.chunk) : o.chunk; }
+
+    ~Impl() {
+        for (Dev& d : D) {
+            cudaSetDevice(d.id);
+            cudaDeviceSynchronize();
+        }
+        for (size_t i = 0; i < owned.size(); ++i) {
+            cudaSetDevice(owned_dev[i]);
+            cudaFree(owned[i]);
+        }
+        for (Dev& d : D) {
+            cudaSetDevice(d.id);
+            if (d.pin) cudaFreeHost(d.pin);
+            if (d.emb_h) cudaFreeHost(d.emb_h);
+            if (d.pos_h) cudaFreeHost(d.pos_h);
+            if (d.top_h) cudaFreeHost(d.top_h);
+            if (d.lg_h) cudaFreeHost(d.lg_h);
+            if (d.blas) cublasDestroy(d.blas);
+            if (d.hop) cudaEventDestroy(d.hop);
+            if (d.s) cudaStreamDestroy(d.s);
+        }
+    }
+
+    template <class T>
+    bool dalloc(int dev, T*& p, size_t n, std::string& err) {
+        void* v = nullptr;
+        if (cudaMalloc(&v, std::max<size_t>(n * sizeof(T), 16)) != cudaSuccess) {
+            err = "CUDA" + std::to_string(dev) + ": out of device memory (" + std::to_string(n * sizeof(T) >> 20) + " MB)";
+            return false;
+        }
+        owned.push_back(v);
+        owned_dev.push_back(dev);
+        p = (T*) v;
+        return true;
+    }
+    void own(std::vector<void*>& ow, int dev) {
+        for (void* x : ow) {
+            owned.push_back(x);
+            owned_dev.push_back(dev);
+        }
+        ow.clear();
+    }
+
+    static std::string N(int li) { return "blk." + std::to_string(li) + "."; }
+
+    size_t tbytes(const std::string& name) const {
+        const Tensor* t = pk.get(name);
+        return t ? t->bytes : 0;
+    }
+    size_t dense_bytes(int li) const {
+        const std::string n = N(li);
+        size_t b = 0;
+        for (const char* x : {"attn_q.weight", "attn_k.weight", "attn_v.weight", "attn_output.weight", "ffn_up.weight",
+                              "ffn_down.weight", "ffn_up_shexp.weight", "ffn_down_shexp.weight", "ffn_gate_inp.weight",
+                              "ffn_post_exp_norm.weight"})
+            b += tbytes(n + x);
+        return b + 16 * (size_t) g.dim * 4;
+    }
+    size_t blob_of(int li) const {
+        return g.moe[(size_t) li] ? up(tbytes(N(li) + "ffn_up_exps.0")) + up(tbytes(N(li) + "ffn_down_exps.0")) : 0;
+    }
+
+    bool expert_layout(Layer& l, int li, std::string& err) {
+        const std::string n = N(li);
+        const Tensor* u0 = pk.get(n + "ffn_up_exps.0");
+        const Tensor* d0 = pk.get(n + "ffn_down_exps.0");
+        const int tu = u0 ? gg::type_of(u0->dtype) : -1, td = d0 ? gg::type_of(d0->dtype) : -1;
+        if (!u0 || !d0 || !gg::expert_type(tu) || !gg::expert_type(td) ||
+            u0->bytes != (size_t) g.ff * gg::row_bytes(tu, g.dim) || d0->bytes != (size_t) g.dim * gg::row_bytes(td, g.ff)) {
+            err = n + "ffn_up_exps / ffn_down_exps: not [ff][dim] / [dim][ff] expert matrices of a type the GGUF kernels "
+                      "take (" + (u0 ? u0->dtype : std::string("missing")) + ", " + (d0 ? d0->dtype : std::string("missing")) + ")";
+            return false;
+        }
+        l.up_bytes = u0->bytes;
+        l.down_bytes = d0->bytes;
+        l.src.assign((size_t) g.n_exp, {});
+        for (int e = 0; e < g.n_exp; ++e) {
+            const Tensor* tu_e = pk.get(n + "ffn_up_exps." + std::to_string(e));
+            const Tensor* td_e = pk.get(n + "ffn_down_exps." + std::to_string(e));
+            if (!tu_e || !td_e || tu_e->bytes != u0->bytes || td_e->bytes != d0->bytes || tu_e->dtype != u0->dtype ||
+                td_e->dtype != d0->dtype) {
+                err = n + "expert " + std::to_string(e) + ": missing, or not expert 0's type and size";
+                return false;
+            }
+            l.src[(size_t) e].up = pk.data(*tu_e);
+            l.src[(size_t) e].down = pk.data(*td_e);
+        }
+        // the blob: up | down; the gate role reads up too (relu(u) relu(u), limit -1)
+        l.lay = x3::ExpertLayout{};
+        l.lay.fmt = gg::kFmtGG;
+        l.lay.cb = 0;
+        l.lay.trellis[0] = l.lay.suh[0] = l.lay.svh[0] = 0;
+        l.lay.trellis[1] = l.lay.suh[1] = l.lay.svh[1] = 0;
+        l.lay.trellis[2] = l.lay.suh[2] = l.lay.svh[2] = up(u0->bytes);
+        l.lay.gg_type[0] = l.lay.gg_type[1] = tu;
+        l.lay.gg_type[2] = td;
+        l.blob = up(u0->bytes) + up(d0->bytes);
+        return true;
+    }
+    void assemble(const Layer& l, int e, uint8_t* dst) const {
+        std::memcpy(dst, l.src[(size_t) e].up, l.up_bytes);
+        std::memcpy(dst + l.lay.trellis[2], l.src[(size_t) e].down, l.down_bytes);
+    }
+
+    bool load(const Options& opt, std::string& err) {
+        const double t0 = now();
+        o = opt;
+        // (v1: the prompt path for every forward, one conversation; the rest of maya-mm3's machinery not here)
+        if (o.fast_decode) info.push_back("NOTE: maya-ergo v1: tokens on the prompt path (no fast decode yet)");
+        o.fast_decode = false;
+        if (o.dspark) info.push_back("NOTE: maya-ergo v1: no DSpark draft");
+        o.dspark = false;
+        o.vision = false;
+        o.cpu_threads = -1;
+        o.seqs = 1;
+        o.kv_resident = 0;
+        if (!o.ablate.empty()) info.push_back("NOTE: maya-ergo v1: --ablate not supported - off");
+        o.ablate.clear();
+        if (!pk.load(o.pack, err) || !g.read(pk, err)) return false;
+        {
+            const char* ls = ::mm3::env("MM3_LT_STORE");
+            gg::set_lt_store(ls != nullptr ? ls : (o.pack + "/lt-picks.txt").c_str());
+            gg::set_gemm(o.prefill_gemm > 0 ? 1 : 0);
+        }
+        const Tensor* emb = pk.get("token_embd.weight");
+        if (emb == nullptr || gg::host_row_bytes(emb->dtype, g.dim) * (size_t) g.vocab != emb->bytes) {
+            err = "token_embd.weight: " + (emb ? emb->dtype + " of " + std::to_string(emb->bytes) + " bytes" : std::string("missing")) +
+                  ", not [vocab][dim] in a type read here";
+            return false;
+        }
+        info.push_back("weights: GGUF " + pk.str("quant_name", "?") + " (dense " + pk.str("gguf.dense", "?") + ", experts " +
+                       pk.str("gguf.experts", "?") + "), " + std::to_string(g.n_layers) + " layers, " +
+                       std::to_string(g.n_exp) + " experts top " + std::to_string(g.k_exp));
+        int ndev = 0;
+        CK(cudaGetDeviceCount(&ndev));
+        if (o.gpus.empty())
+            for (int i = 0; i < ndev; ++i) o.gpus.push_back(i);
+        for (int id : o.gpus) {
+            if (id < 0 || id >= ndev) {
+                err = "no CUDA" + std::to_string(id);
+                return false;
+            }
+            Dev d;
+            d.id = id;
+            CK(cudaSetDevice(id));
+            CK(cudaStreamCreateWithFlags(&d.s, cudaStreamNonBlocking));
+            CK(cudaEventCreateWithFlags(&d.hop, cudaEventDisableTiming));
+            CB(cublasCreate(&d.blas));
+            CB(cublasSetStream(d.blas, d.s));
+            CB(cublasSetMathMode(d.blas, CUBLAS_PEDANTIC_MATH));
+            size_t fr = 0, tot = 0;
+            CK(cudaMemGetInfo(&fr, &tot));
+            d.free0 = fr;
+            D.push_back(std::move(d));
+        }
+        // KV: full-length BF16 caches (v1; the sliding-window layers' ring later)
+        const size_t kvpos = (size_t) g.n_kv * g.hd * 2 * 2;
+        // the layers over the GPUs by what each needs (dense weights, all its experts, its caches) against each GPU's
+        // free memory, the last GPU's less the output head
+        {
+            std::vector<double> w((size_t) g.n_layers), cap(D.size());
+            for (int li = 0; li < g.n_layers; ++li)
+                w[(size_t) li] = (double) dense_bytes(li) + (double) g.n_exp * (double) blob_of(li) +
+                                 (double) o.max_ctx * (double) kvpos;
+            double total = 0, wsum = 0;
+            for (size_t i = 0; i < D.size(); ++i) {
+                cap[i] = (double) D[i].free0;
+                if (i + 1 == D.size()) cap[i] -= (double) tbytes("output.weight") + (double) kHeadRows * g.vocab * 4;
+                cap[i] = std::max(cap[i], 0.05 * (double) D[i].free0);
+                total += cap[i];
+            }
+            for (double x : w) wsum += x;
+            L.assign((size_t) g.n_layers, {});
+            const auto& sp = o.layer_split;
+            if (!sp.empty() && (sp.size() + 1 != D.size() || !std::is_sorted(sp.begin(), sp.end()) || sp.front() < 1 ||
+                                sp.back() >= g.n_layers)) {
+                err = "--layer-split: " + std::to_string(D.size() - 1) + " increasing first layers in 1 .. " +
+                      std::to_string(g.n_layers - 1);
+                return false;
+            }
+            double acc = 0, wacc = 0;
+            size_t di = 0;
+            for (int li = 0; li < g.n_layers; ++li) {
+                if (sp.empty()) {
+                    const double mid = (wacc + 0.5 * w[(size_t) li]) / wsum * total;
+                    wacc += w[(size_t) li];
+                    while (di + 1 < D.size() && acc + cap[di] < mid) acc += cap[di++];
+                } else {
+                    while (di < sp.size() && li >= sp[di]) ++di;
+                }
+                L[(size_t) li].dev = (int) di;
+                D[di].layers.push_back(li);
+            }
+        }
+        inv_freq.resize((size_t) g.hd / 2);
+        k::rope_inv_freq(g.theta, g.hd, inv_freq.data());
+        inv_dev.resize(D.size());
+        const int T = o.chunk;
+        const int ffmax = std::max({g.ff_dense, g.ff_shared, g.ff});
+        const int rows = T * g.k_exp;
+        std::vector<void*> ow;
+        for (size_t di = 0; di < D.size(); ++di) {
+            Dev& d = D[di];
+            const int dv = d.id;
+            CK(cudaSetDevice(dv));
+            auto A = [&](auto*& p, size_t n) { return dalloc(dv, p, n, err); };
+            if (!A(d.h, (size_t) T * g.dim) || !A(d.xn, (size_t) T * g.dim) || !A(d.q, (size_t) T * g.n_head * g.hd) ||
+                !A(d.k, (size_t) T * g.n_kv * g.hd) || !A(d.v, (size_t) T * g.n_kv * g.hd) ||
+                !A(d.att, (size_t) T * g.n_head * g.hd) || !A(d.ao, (size_t) T * g.dim) ||
+                !A(d.g, (size_t) T * ffmax) || !A(d.logit, (size_t) T * g.n_exp) || !A(d.w, (size_t) T * g.k_exp) ||
+                !A(d.y, (size_t) rows * g.dim) || !A(d.sh, (size_t) T * g.dim) || !A(d.xn16, (size_t) T * g.dim) ||
+                !A(d.att16, (size_t) T * g.n_head * g.hd) ||
+                !A(d.h16, std::max((size_t) rows * g.ff, (size_t) T * ffmax)) || !A(d.pos, (size_t) T) ||
+                !A(d.top, (size_t) T * g.k_exp) || !A(d.rowidx, (size_t) rows) || !A(d.invrow, (size_t) rows) ||
+                !A(d.bounds, (size_t) g.n_exp + 1) || !A(inv_dev[di], inv_freq.size()))
+                return false;
+            CK(cudaMemcpy(inv_dev[di], inv_freq.data(), inv_freq.size() * 4, cudaMemcpyHostToDevice));
+            if (!gg::prepare(d.s)) {
+                err = "CUDA" + std::to_string(dv) + ": the GGUF kernels' scratch did not fit";
+                return false;
+            }
+            if (!x3::prepare(d.s)) {
+                err = "CUDA" + std::to_string(dv) + ": the kernels' scratch did not fit";
+                return false;
+            }
+            for (int li : d.layers) {
+                Layer& l = L[(size_t) li];
+                const std::string n = N(li);
+                const size_t D1 = (size_t) g.dim;
+                l.moe = g.moe[(size_t) li] != 0;
+                l.swa = g.swa[(size_t) li] != 0;
+                size_t& b = up_bytes;
+                l.an = upload_f32(pk, n + "attn_norm.weight", D1, ow, b, err);
+                if (err.empty()) l.qn = upload_f32(pk, n + "attn_q_norm.weight", (size_t) g.hd, ow, b, err);
+                if (err.empty()) l.kn = upload_f32(pk, n + "attn_k_norm.weight", (size_t) g.hd, ow, b, err);
+                if (err.empty()) l.pan = upload_f32(pk, n + "post_attention_norm.weight", D1, ow, b, err);
+                if (err.empty()) l.ars = upload_f32(pk, n + "attn_resid_scale.weight", D1, ow, b, err);
+                if (err.empty()) l.fn = upload_f32(pk, n + "ffn_norm.weight", D1, ow, b, err);
+                if (err.empty()) l.pfn = upload_f32(pk, n + "post_ffw_norm.weight", D1, ow, b, err);
+                if (err.empty()) l.frs = upload_f32(pk, n + "ffn_resid_scale.weight", D1, ow, b, err);
+                if (err.empty()) l.q = upload_gg(pk, n + "attn_q.weight", ow, b, err);
+                if (err.empty()) l.k = upload_gg(pk, n + "attn_k.weight", ow, b, err);
+                if (err.empty()) l.v = upload_gg(pk, n + "attn_v.weight", ow, b, err);
+                if (err.empty()) l.o = upload_gg(pk, n + "attn_output.weight", ow, b, err);
+                if (!l.moe) {
+                    if (err.empty()) l.up = upload_gg(pk, n + "ffn_up.weight", ow, b, err);
+                    if (err.empty()) l.down = upload_gg(pk, n + "ffn_down.weight", ow, b, err);
+                } else {
+                    if (err.empty()) l.gate = upload_f32(pk, n + "ffn_gate_inp.weight", (size_t) g.n_exp * D1, ow, b, err);
+                    if (err.empty()) l.bias = upload_f32(pk, n + "exp_probs_b.bias", (size_t) g.n_exp, ow, b, err);
+                    if (err.empty()) l.pen = upload_f32(pk, n + "ffn_post_exp_norm.weight", (size_t) g.n_exp * D1, ow, b, err);
+                    if (err.empty()) l.psn = upload_f32(pk, n + "ffn_post_shexp_norm.weight", D1, ow, b, err);
+                    if (err.empty()) l.su = upload_gg(pk, n + "ffn_up_shexp.weight", ow, b, err);
+                    if (err.empty()) l.sd = upload_gg(pk, n + "ffn_down_shexp.weight", ow, b, err);
+                    if (err.empty() && expert_layout(l, li, err)) d.slot_bytes = std::max(d.slot_bytes, l.blob);
+                }
+                own(ow, dv);
+                if (!err.empty()) return false;
+                if (l.q.n != g.n_head * g.hd || l.k.n != g.n_kv * g.hd || l.v.n != g.n_kv * g.hd || l.o.k != g.n_head * g.hd) {
+                    err = n + "attention: matrices not of the geometry";
+                    return false;
+                }
+                const size_t kvrows = (size_t) o.max_ctx * g.n_kv * g.hd;
+                if (!A(l.kc, kvrows) || !A(l.vc, kvrows)) return false;
+            }
+            if (di + 1 == D.size()) {
+                head_dev = (int) di;
+                if (!A(d.lg, (size_t) kHeadRows * g.vocab)) return false;
+                CK(cudaMallocHost(&d.lg_h, (size_t) kHeadRows * g.vocab * sizeof(float)));
+                norm1 = upload_f32(pk, "output_norm.weight", (size_t) g.dim, ow, up_bytes, err);
+                if (err.empty()) head = upload_gg(pk, "output.weight", ow, up_bytes, err);
+                own(ow, dv);
+                if (!err.empty()) return false;
+            }
+            if (d.slot_bytes > 0) {
+                d.n_slots = std::max(8, o.staging);
+                if (!A(d.stg, (size_t) d.n_slots * d.slot_bytes)) return false;
+                d.slot_owner.assign((size_t) d.n_slots, -1);
+                d.slot_used.assign((size_t) d.n_slots, -1);
+                CK(cudaMallocHost(&d.pin, d.slot_bytes));
+            }
+            CK(cudaMallocHost(&d.pos_h, (size_t) T * sizeof(int)));
+            CK(cudaMallocHost(&d.top_h, (size_t) T * g.k_exp * sizeof(int)));
+            if (L[0].dev == (int) di) CK(cudaMallocHost(&d.emb_h, (size_t) T * g.dim * sizeof(float)));
+        }
+        // the routed experts kept in VRAM while each GPU keeps reserve_gb free: round robin over its layers
+        size_t res_total = 0, all_total = 0;
+        for (Dev& d : D) {
+            CK(cudaSetDevice(d.id));
+            size_t fr = 0, tot = 0;
+            CK(cudaMemGetInfo(&fr, &tot));
+            const size_t reserve = (size_t) ((o.reserve_gb < 0 ? 1.0 : o.reserve_gb) * (1u << 30));
+            size_t budget = fr > reserve ? fr - reserve : 0;
+            std::vector<int> ml;
+            for (int li : d.layers)
+                if (L[(size_t) li].moe) ml.push_back(li);
+            std::vector<int> nres(ml.size(), 0);
+            const int cap = o.resident_cap < 0 ? g.n_exp : std::min(o.resident_cap, g.n_exp);
+            for (bool grew = true; grew;) {
+                grew = false;
+                for (size_t i = 0; i < ml.size(); ++i) {
+                    const Layer& l = L[(size_t) ml[i]];
+                    if (nres[i] < cap && budget >= l.blob) {
+                        budget -= l.blob;
+                        ++nres[i];
+                        grew = true;
+                    }
+                }
+            }
+            for (size_t i = 0; i < ml.size(); ++i) {
+                Layer& l = L[(size_t) ml[i]];
+                l.res_slot.assign((size_t) g.n_exp, -1);
+                l.res_ids.clear();
+                if (nres[i] > 0 && !dalloc(d.id, l.res_base, (size_t) nres[i] * l.blob, err)) return false;
+                for (int sl = 0; sl < nres[i]; ++sl) {
+                    l.res_slot[(size_t) sl] = sl;
+                    l.res_ids.push_back(sl);
+                }
+                st.resident += nres[i];
+                res_total += (size_t) nres[i] * l.blob;
+                all_total += (size_t) g.n_exp * l.blob;
+            }
+        }
+        st.vram_gb = (double) res_total / (1u << 30);
+        st.all_gb = (double) all_total / (1u << 30);
+        // the resident blobs from the files: two pinned buffers in turn a GPU
+        for (Dev& d : D) {
+            CK(cudaSetDevice(d.id));
+            size_t mx = 0;
+            for (int li : d.layers) mx = std::max(mx, L[(size_t) li].blob);
+            if (mx == 0) continue;
+            uint8_t* pin[2] = {nullptr, nullptr};
+            cudaEvent_t ev[2];
+            for (int b = 0; b < 2; ++b) {
+                CK(cudaMallocHost(&pin[b], mx));
+                CK(cudaEventCreateWithFlags(&ev[b], cudaEventDisableTiming));
+                CK(cudaEventRecord(ev[b], d.s));
+            }
+            int n = 0;
+            for (int li : d.layers) {
+                const Layer& l = L[(size_t) li];
+                for (size_t s = 0; s < l.res_ids.size(); ++s, ++n) {
+                    const int b = n & 1;
+                    CK(cudaEventSynchronize(ev[b]));
+                    assemble(l, l.res_ids[s], pin[b]);
+                    CK(cudaMemcpyAsync(l.res_base + s * l.blob, pin[b], l.blob, cudaMemcpyHostToDevice, d.s));
+                    CK(cudaEventRecord(ev[b], d.s));
+                }
+            }
+            CK(cudaStreamSynchronize(d.s));
+            for (int b = 0; b < 2; ++b) {
+                cudaFreeHost(pin[b]);
+                cudaEventDestroy(ev[b]);
+            }
+        }
+        // peer access where the GPUs have it (the forward's hops)
+        for (Dev& a : D)
+            for (Dev& b : D) {
+                if (&a == &b) continue;
+                int can = 0;
+                if (cudaDeviceCanAccessPeer(&can, a.id, b.id) == cudaSuccess && can) {
+                    cudaSetDevice(a.id);
+                    cudaDeviceEnablePeerAccess(b.id, 0);
+                }
+                cudaGetLastError();
+            }
+        for (Dev& d : D) {
+            CK(cudaSetDevice(d.id));
+            CK(cudaDeviceSynchronize());
+            size_t fr = 0, tot = 0;
+            CK(cudaMemGetInfo(&fr, &tot));
+            int nr = 0;
+            for (int li : d.layers) nr += (int) L[(size_t) li].res_ids.size();
+            if (!d.layers.empty())
+                info.push_back("CUDA" + std::to_string(d.id) + ": layers " + std::to_string(d.layers.front()) + "-" +
+                               std::to_string(d.layers.back()) + ", " + std::to_string(nr) + " experts resident, " +
+                               std::to_string(d.n_slots) + " staging slots, " + std::to_string(fr >> 20) + " MB free");
+            char b[400];
+            std::snprintf(b, sizeof b,
+                          "VRAM dev=%d pci=- total=%zu free=%zu weights=0 kv=0 kv_ram=0 act=0 drafter=0 window=0 pool=0 "
+                          "tail=0 borrow=0 vision=0 vision_own=0 prompt=0 tp=0 tp_n=1 slots=%d ctx=%d layers=%d-%d",
+                          d.id, tot, fr, d.n_slots + nr, o.max_ctx, d.layers.empty() ? 0 : d.layers.front(),
+                          d.layers.empty() ? -1 : d.layers.back());
+            vram.push_back(b);
+        }
+        info.push_back("experts: " + std::to_string(st.resident) + " of " +
+                       std::to_string(g.n_exp * (int) std::count(g.moe.begin(), g.moe.end(), 1)) + " in VRAM (" +
+                       std::to_string((int) st.vram_gb) + " of " + std::to_string((int) st.all_gb) +
+                       " GB), the rest staged from the model's files");
+        info.push_back("KV cache: BF16, " + std::to_string(kvpos * g.n_layers / 1024) + " KB a position, context " +
+                       std::to_string(o.max_ctx));
+        st.load_s = now() - t0;
+        return true;
+    }
+
+    // y = x W for T rows: the GEMV (F32 x) for a few rows, else the prompt path's GEMM (FP16 x)
+    bool matmul(const x3::Mat& m, const float* xf, const uint16_t* x16, int T, float* y, Dev& d, std::string& err) {
+        if (T <= kMvRows && m.k <= kMvMaxK) {
+            const int cols = std::max(1, x3::mv_cols(m));
+            for (int c0 = 0; c0 < T; c0 += cols) {
+                x3::MvJob j;
+                j.m = &m;
+                j.xf = xf + (size_t) c0 * m.k;
+                j.y = y + (size_t) c0 * m.n;
+                j.ncol = std::min(cols, T - c0);
+                j.xf_cs = (size_t) m.k;
+                j.y_cs = (size_t) m.n;
+                if (!x3::mv(&j, 1, d.s)) {
+                    err = "mv";
+                    return false;
+                }
+            }
+            return true;
+        }
+        x3::gemm_rows(m, x16, m.k, T, y, m.n, 0.0f, d.s);
+        return true;
+    }
+
+    bool stage(const Layer& l, Dev& d, int e, int s, std::string& err) {
+        CK(cudaStreamSynchronize(d.s));   // (the pinned blob is free)
+        assemble(l, e, d.pin);
+        CK(cudaMemcpyAsync(d.stg + (size_t) s * d.slot_bytes, d.pin, l.blob, cudaMemcpyHostToDevice, d.s));
+        ++st.staged;
+        return true;
+    }
+
+    // the routed experts of layer l for this chunk (maya-mm3's experts(): a pass over the resident ones, then one a
+    // batch of staging slots) -> y rows (sorted by expert), invrow
+    bool experts(Layer& l, Dev& d, int T, const std::vector<int>& top, std::string& err) {
+        const int K = g.k_exp;
+        std::vector<std::vector<int>> rows_of((size_t) g.n_exp);
+        for (int t = 0; t < T; ++t)
+            for (int i = 0; i < K; ++i) rows_of[(size_t) top[(size_t) t * K + i]].push_back(t * K + i);
+        std::vector<int> staged;
+        for (int e = 0; e < g.n_exp; ++e)
+            if (!rows_of[(size_t) e].empty() && l.res_slot[(size_t) e] < 0) staged.push_back(e);
+        struct Pass {
+            const uint8_t* wbase;
+            size_t stride;
+            std::vector<int> slot_expert;
+            int row0 = 0, rows = 0, max_rows = 0;
+            std::vector<int> bounds;
+            bool staged = false;
+        };
+        std::vector<Pass> passes;
+        if (!l.res_ids.empty()) passes.push_back({l.res_base, l.blob, l.res_ids});
+        const long long lid = (long long) (&l - L.data());
+        for (size_t si = 0; si < staged.size();) {
+            std::vector<int> se((size_t) d.n_slots, -1), fresh;
+            for (int n = 0; si < staged.size() && n < d.n_slots; ++si, ++n) {
+                const int e = staged[si];
+                int at = -1;
+                for (int s = 0; s < d.n_slots; ++s)
+                    if (d.slot_owner[(size_t) s] == lid * 1024 + e) at = s;
+                if (at >= 0 && se[(size_t) at] < 0) se[(size_t) at] = e;
+                else fresh.push_back(e);
+            }
+            for (int e : fresh) {
+                int best = -1;
+                for (int s = 0; s < d.n_slots; ++s)
+                    if (se[(size_t) s] < 0 && (best < 0 || d.slot_used[(size_t) s] < d.slot_used[(size_t) best])) best = s;
+                se[(size_t) best] = e;   // (a batch is at most n_slots experts: a free slot is always there)
+            }
+            Pass p{d.stg, d.slot_bytes, std::move(se)};
+            p.staged = true;
+            passes.push_back(std::move(p));
+        }
+        std::vector<int> rowidx, invrow((size_t) T * K, -1);
+        rowidx.reserve((size_t) T * K);
+        for (Pass& p : passes) {
+            p.row0 = (int) rowidx.size();
+            for (int e : p.slot_expert) {
+                p.bounds.push_back((int) rowidx.size());
+                if (e < 0) continue;
+                for (int ent : rows_of[(size_t) e]) {
+                    invrow[(size_t) ent] = (int) rowidx.size();
+                    rowidx.push_back(ent / K);
+                }
+                p.max_rows = std::max(p.max_rows, (int) rows_of[(size_t) e].size());
+            }
+            p.bounds.push_back((int) rowidx.size());
+            p.rows = (int) rowidx.size() - p.row0;
+        }
+        if ((int) rowidx.size() != T * K) {
+            err = "internal: routed rows " + std::to_string(rowidx.size());
+            return false;
+        }
+        CK(cudaMemcpyAsync(d.rowidx, rowidx.data(), rowidx.size() * 4, cudaMemcpyHostToDevice, d.s));
+        CK(cudaMemcpyAsync(d.invrow, invrow.data(), invrow.size() * 4, cudaMemcpyHostToDevice, d.s));
+        for (const Pass& p : passes) {
+            if (p.rows == 0) continue;
+            if (p.staged) {
+                for (int s = 0; s < d.n_slots; ++s) {
+                    const int e = p.slot_expert[(size_t) s];
+                    if (e < 0) continue;
+                    if (d.slot_owner[(size_t) s] != lid * 1024 + e) {
+                        if (!stage(l, d, e, s, err)) return false;
+                        d.slot_owner[(size_t) s] = lid * 1024 + e;
+                    }
+                    d.slot_used[(size_t) s] = fwd;
+                }
+            }
+            CK(cudaMemcpyAsync(d.bounds, p.bounds.data(), p.bounds.size() * 4, cudaMemcpyHostToDevice, d.s));
+            x3::SetArgs sa;
+            sa.wbase = p.wbase;
+            sa.stride = p.stride;
+            sa.lay = l.lay;
+            sa.n_exp = (int) p.slot_expert.size();
+            sa.bounds = d.bounds;
+            sa.row0 = p.row0;
+            sa.max_rows = p.max_rows;
+            sa.n_embd = g.dim;
+            sa.n_ff = g.ff;
+            sa.limit = -1.0f;   // (ds4_iq.cu: relu(g) relu(u) - the gate role reads up: relu(u)^2)
+            sa.hbounds = p.bounds.data();
+            sa.x16 = d.xn16;
+            sa.graw = d.y + (size_t) p.row0 * g.dim;
+            x3::set_gate_up(sa, d.xn, g.dim, d.rowidx + p.row0, d.h16, g.ff, d.s);
+            x3::set_down(sa, d.h16, g.ff, d.y + (size_t) p.row0 * g.dim, g.dim, d.s);
+            CK(cudaStreamSynchronize(d.s));   // (the next pass rewrites the bounds and h16)
+        }
+        return true;
+    }
+
+    bool layer(int li, int T, std::string& err) {
+        Layer& l = L[(size_t) li];
+        Dev& d = D[(size_t) l.dev];
+        const int nq = g.n_head * g.hd, nk = g.n_kv * g.hd;
+        // attention
+        k::rms(d.h, l.an, T, g.dim, g.eps, d.xn, d.xn16, d.s);
+        if (!matmul(l.q, d.xn, d.xn16, T, d.q, d, err) || !matmul(l.k, d.xn, d.xn16, T, d.k, d, err) ||
+            !matmul(l.v, d.xn, d.xn16, T, d.v, d, err))
+            return false;
+        ek::qk_norm_rope(d.q, d.k, d.v, l.qn, l.kn, d.pos, T, g.n_head, g.n_kv, l.swa, inv_dev[(size_t) l.dev], g.eps,
+                         l.kc, l.vc, d.s);
+        ek::attn(d.q, l.kc, l.vc, d.pos, T, g.n_head, g.n_kv, l.swa ? g.window : 0, 1.0f / std::sqrt((float) g.hd), d.att,
+                 d.s);
+        k::to_f16(d.att, T, nq, nq, d.att16, nq, d.s);
+        if (!matmul(l.o, d.att, d.att16, T, d.ao, d, err)) return false;
+        ek::post_residual(d.ao, l.pan, l.ars, T, g.dim, g.eps, d.h, d.s);   // h = rms(o) w + h rs (ffn_inp)
+        (void) nk;
+        // FFN
+        k::rms(d.h, l.fn, T, g.dim, g.eps, d.xn, d.xn16, d.s);
+        if (!l.moe) {
+            if (!matmul(l.up, d.xn, d.xn16, T, d.g, d, err)) return false;
+            ek::relu2(d.g, (size_t) T * g.ff_dense, d.g, d.h16, d.s);
+            if (!matmul(l.down, d.g, d.h16, T, d.ao, d, err)) return false;
+        } else {
+            const float one = 1.0f, zero = 0.0f;
+            CB(cublasSgemm(d.blas, CUBLAS_OP_T, CUBLAS_OP_N, g.n_exp, T, g.dim, &one, l.gate, g.dim, d.xn, g.dim, &zero,
+                           d.logit, g.n_exp));
+            k::route(d.logit, l.bias, T, g.n_exp, g.k_exp, d.top, d.w, d.s);
+            // the shared expert into sh, its own norm
+            if (!matmul(l.su, d.xn, d.xn16, T, d.g, d, err)) return false;
+            ek::relu2(d.g, (size_t) T * g.ff_shared, d.g, d.h16, d.s);
+            if (!matmul(l.sd, d.g, d.h16, T, d.sh, d, err)) return false;
+            k::rms(d.sh, l.psn, T, g.dim, g.eps, d.sh, nullptr, d.s);
+            CK(cudaMemcpyAsync(d.top_h, d.top, (size_t) T * g.k_exp * 4, cudaMemcpyDeviceToHost, d.s));
+            CK(cudaStreamSynchronize(d.s));
+            const std::vector<int> top(d.top_h, d.top_h + (size_t) T * g.k_exp);
+            for (int e : top)
+                if (e < 0 || e >= g.n_exp) {
+                    err = "layer " + std::to_string(li) + ": routed to expert " + std::to_string(e) + " (non-finite router?)";
+                    return false;
+                }
+            st.profiled += (long) top.size();
+            if (!experts(l, d, T, top, err)) return false;
+            ek::expert_norm(d.y, d.invrow, d.top, l.pen, T, g.k_exp, g.dim, g.eps, d.s);
+            k::moe_combine(nullptr, d.y, d.invrow, d.w, d.sh, T, g.k_exp, g.dim, g.scale, d.ao, d.s);
+        }
+        ek::post_residual(d.ao, l.pfn, l.frs, T, g.dim, g.eps, d.h, d.s);   // h = rms(ffn) w + h rs
+        return true;
+    }
+
+    bool embed(const int* ids, int T, float* h, std::string& err) const {
+        const Tensor* emb = pk.get("token_embd.weight");
+        for (int t = 0; t < T; ++t) {
+            if (ids[t] < 0 || ids[t] >= g.vocab) {
+                err = "token id " + std::to_string(ids[t]) + " outside the vocabulary";
+                return false;
+            }
+            if (!gg::host_row(emb->dtype, pk.data(*emb), g.dim, ids[t], &h[(size_t) t * g.dim])) {
+                err = "the token embedding's type " + emb->dtype + " is not read here";
+                return false;
+            }
+        }
+        return true;
+    }
+
+    bool hop(Dev& a, Dev& b, size_t bytes, std::string& err) {
+        CK(cudaSetDevice(a.id));
+        CK(cudaEventRecord(a.hop, a.s));
+        CK(cudaSetDevice(b.id));
+        CK(cudaStreamWaitEvent(b.s, a.hop, 0));
+        CK(cudaMemcpyPeerAsync(b.h, b.id, a.h, a.id, bytes, b.s));
+        return true;
+    }
+
+    bool chunk(const int* ids, int T, int pos0, int want, float* logits, std::string& err) {
+        ++fwd;
+        if (pos0 + T > o.max_ctx) {
+            err = "the context is full (" + std::to_string(o.max_ctx) + ")";
+            return false;
+        }
+        int cur = L[0].dev;
+        float* h = D[(size_t) cur].emb_h;
+        if (!embed(ids, T, h, err)) return false;
+        for (Dev& d : D) {
+            for (int t = 0; t < T; ++t) d.pos_h[t] = pos0 + t;
+            CK(cudaSetDevice(d.id));
+            CK(cudaMemcpyAsync(d.pos, d.pos_h, (size_t) T * 4, cudaMemcpyHostToDevice, d.s));
+        }
+        CK(cudaSetDevice(D[(size_t) cur].id));
+        CK(cudaMemcpyAsync(D[(size_t) cur].h, h, (size_t) T * g.dim * 4, cudaMemcpyHostToDevice, D[(size_t) cur].s));
+        for (int li = 0; li < g.n_layers; ++li) {
+            const int dv = L[(size_t) li].dev;
+            if (dv != cur) {
+                if (!hop(D[(size_t) cur], D[(size_t) dv], (size_t) T * g.dim * 4, err)) return false;
+                cur = dv;
+            }
+            CK(cudaSetDevice(D[(size_t) dv].id));
+            if (!layer(li, T, err)) return false;
+            if (const char* dp = ::mm3::env("ERGO_DUMP_HS")) {   // (debugging: every layer's output rows, F32)
+                std::vector<float> hh((size_t) T * g.dim);
+                CK(cudaMemcpyAsync(hh.data(), D[(size_t) dv].h, hh.size() * 4, cudaMemcpyDeviceToHost, D[(size_t) dv].s));
+                CK(cudaStreamSynchronize(D[(size_t) dv].s));
+                if (std::FILE* f = std::fopen(dp, li == 0 && pos0 == 0 ? "wb" : "ab")) {
+                    std::fwrite(hh.data(), 4, hh.size(), f);
+                    std::fclose(f);
+                }
+            }
+            if (o.verbose) {
+                CK(cudaStreamSynchronize(D[(size_t) dv].s));
+                const int e = gg::launch_errors() + x3::launch_errors();
+                if (e) {
+                    err = "launch errors: " + std::to_string(e) + " (layer " + std::to_string(li) + ")";
+                    return false;
+                }
+            }
+        }
+        if (want > 0) {
+            Dev& a = D[(size_t) cur];
+            Dev& hd = D[(size_t) head_dev];
+            if (cur != head_dev && !hop(a, hd, (size_t) T * g.dim * 4, err)) return false;
+            CK(cudaSetDevice(hd.id));
+            const float* last = hd.h + (size_t) (T - want) * g.dim;
+            k::rms(last, norm1, want, g.dim, g.eps, hd.xn, hd.xn16, hd.s);
+            for (int r0 = 0; r0 < want; r0 += kHeadRows) {
+                const int nr = std::min(kHeadRows, want - r0);
+                if (!matmul(head, hd.xn + (size_t) r0 * g.dim, hd.xn16 + (size_t) r0 * g.dim, nr, hd.lg, hd, err))
+                    return false;
+                CK(cudaMemcpyAsync(hd.lg_h, hd.lg, (size_t) nr * g.vocab * 4, cudaMemcpyDeviceToHost, hd.s));
+                CK(cudaStreamSynchronize(hd.s));
+                std::memcpy(logits + (size_t) r0 * g.vocab, hd.lg_h, (size_t) nr * g.vocab * 4);
+            }
+        }
+        for (Dev& d : D) {
+            CK(cudaSetDevice(d.id));
+            CK(cudaStreamSynchronize(d.s));
+        }
+        const int e = gg::launch_errors() + x3::launch_errors();
+        if (e) {
+            err = "kernel launch errors: " + std::to_string(e);
+            return false;
+        }
+        return true;
+    }
+};
+
+Model::Model() : p(new Impl) {}
+Model::~Model() {
+    delete tpe;
+    delete p;
+}
+bool Model::load(const Options& o_in, std::string& err) {
+    Options o = o_in;
+    if (o.tp > 0) o.tp = 0;
+    p->tkey = "ergo-prefill-1";
+    p->tfile = o.prefill_tune.empty() ? o.pack + "/prefill-tune.txt" : o.prefill_tune;
+    return p->load(o, err);
+}
+int Model::chunk() const { return p->run_chunk(); }
+int Model::chunk_max() const { return p->o.chunk; }
+void Model::set_chunk(int c) { p->chunk_run = c; }
+void Model::set_prefill_gemm(int b) { gg::set_gemm(b); }
+int Model::prefill_gemm() const { return gg::gemm_backend(); }
+bool Model::lt_available() const { return gg::gemm_lt_available(); }
+std::string Model::tune_key() const { return p->tkey; }
+std::string Model::tune_file() const { return p->tfile; }
+bool Model::write_tune(const std::string& settings, std::string& err) const {
+    std::ofstream f(p->tfile, std::ios::app);
+    f << p->tkey << "\t" << settings << "\n";
+    if (!f) {
+        err = p->tfile + ": cannot write";
+        return false;
+    }
+    return true;
+}
+int Model::vocab() const { return p->g.vocab; }
+int Model::max_ctx() const { return p->o.max_ctx; }
+int Model::bos() const { return p->g.bos; }
+int Model::eos() const { return p->g.eos; }
+const Stats& Model::stats() const { return p->st; }
+std::vector<std::string> Model::info_lines() const { return p->info; }
+std::vector<std::string> Model::vram_lines() const { return p->vram; }
+int Model::draft_block() const { return 0; }
+const VisionGeo* Model::vision() const { return nullptr; }
+bool Model::encode_image(const uint8_t*, int, int, std::vector<float>&, std::string& err) {
+    err = "maya-ergo: no vision";
+    return false;
+}
+void Model::set_images(std::vector<Image>) {}
+bool Model::draft(int, int, int, std::vector<int>&, std::vector<float>&, std::string& err) {
+    err = "maya-ergo: no DSpark draft";
+    return false;
+}
+bool Model::draft_sampled(int, int, int, const DraftSampling&, const std::vector<float>&, std::vector<int>&,
+                          std::vector<float>&, std::vector<std::vector<std::pair<int, float>>>&, std::string& err) {
+    err = "maya-ergo: no DSpark draft";
+    return false;
+}
+bool Model::save_profile(const std::string&, std::string&) const { return true; }
+bool Model::forward(const int* ids, int n, int pos0, int want, float* logits_out, std::string& err) {
+    p->last_done = 0;
+    want = std::min(want, n);
+    const int C = p->run_chunk();
+    for (int a = 0; a < n; a += C) {
+        const int T = std::min(C, n - a);
+        const int first = n - want;
+        const int w0 = std::max(first, a), w1 = a + T;
+        const int w = logits_out && w1 > w0 ? w1 - w0 : 0;
+        if (w > 0 && w0 != a + T - w) {
+            err = "internal: logits rows";
+            return false;
+        }
+        if (!p->chunk(ids + a, T, pos0 + a, w, w > 0 ? logits_out + (size_t) (w0 - first) * p->g.vocab : nullptr, err))
+            return false;
+        p->last_done = a + T;
+    }
+    p->last_done = n;
+    return true;
+}
+void Model::set_progress(std::function<bool(int)>) {}
+int Model::done() const { return p->last_done; }
+bool Model::pipelined() const { return false; }
+bool Model::forward_ppl(const int*, int, std::string& err) {
+    err = "forward_ppl: the tensor-parallel path's (not in maya-ergo)";
+    return false;
+}
+const std::vector<double>& Model::ppl_nll() const {
+    static const std::vector<double> none;
+    return none;
+}
+int Model::seqs() const { return 1; }
+void Model::bind(int) {}
+bool Model::ablate_loaded() const { return false; }
+void Model::set_ablate(bool) {}
+bool Model::ablating() const { return false; }
+bool Model::forward_rows(const int* ids, const int* seq, const int* pos, int R, float* logits_out, std::string& err) {
+    for (int r = 0; r < R; ++r) {
+        if (seq[r] != 0) {
+            err = "forward_rows: maya-ergo runs one conversation";
+            return false;
+        }
+        if (!forward(ids + r, 1, pos[r], 1, logits_out + (size_t) r * vocab(), err)) return false;
+    }
+    return true;
+}
+int Model::pipe_stages() const { return 1; }
+int Model::pipe_busy() const { return 0; }
+bool Model::pipe_tick(const int*, const int*, const int*, int, int, std::string& err) {
+    err = "pipe_tick: no pipeline in maya-ergo";
+    return false;
+}
+bool Model::pipe_take(int&, std::vector<float>&) { return false; }
+void Model::pipe_drop() {}
+bool Model::forward_cands(const int* ids, int n, int pos0, int want, Cands& c, std::string& err) {
+    want = std::max(0, std::min(want, n));
+    std::vector<float> lg((size_t) want * vocab());
+    if (!forward(ids, n, pos0, want, lg.data(), err)) return false;
+    c.top.assign((size_t) want, {});
+    c.ex.assign((size_t) want, {});
+    for (int r = 0; r < want; ++r)
+        host_cands(lg.data() + (size_t) r * vocab(), vocab(), c.kc, c.extra, c.top[(size_t) r], c.ex[(size_t) r]);
+    return true;
+}
+
+}  // namespace mm3

@@ -693,6 +693,9 @@ __device__ __forceinline__ float swiglu(float gv, float uv, float limit) {   // 
 }
 // MiniMax-M3.1's swigluoai (mm3_exl3.cu's: the same operations)
 __device__ __forceinline__ float swigluoai(float gv, float uv, float limit) {
+    // (maya-ergo: limit < 0 - Ergo's ReLU^2 experts, read with the up matrix as both gate and up: relu(g) relu(u) =
+    //  relu(u)^2; the swigluoai callers pass a limit > 0 or 0, so their path is unchanged)
+    if (limit < 0.0f) return __fmul_rn(fmaxf(gv, 0.0f), fmaxf(uv, 0.0f));
     if (limit > 0.0f) {
         gv = fminf(gv, limit);
         uv = fminf(fmaxf(uv, -limit), limit);

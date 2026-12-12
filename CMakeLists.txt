@@ -890,6 +890,18 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
       set_source_files_properties(src/ds4/ds4_lt.cu PROPERTIES COMPILE_DEFINITIONS STRATA_HIPBLASLT_AVAILABLE=1)
       target_link_libraries(maya-mm3 PRIVATE roc::hipblaslt)
     endif()
+    # maya-ergo: Amazon Ergo (tools/ergo/pack_gguf.py) behind maya-mm3's Model interface - mm3_main.cpp and the mm3
+    # kernels as they are, src/ergo/ergo_model.cu instead of mm3_model.cu
+    add_executable(maya-ergo src/mm3/mm3_main.cpp src/ergo/ergo_model.cu src/ergo/ergo_kernels.cu src/mm3/mm3_kernels.cu
+                             src/mm3/mm3_cpu.cpp src/mm3/mm3_host.cpp ${_mm3_nv_sources} ${_mm3_gguf_sources}
+                             ${_mm3_gguf_cpu_sources})
+    target_include_directories(maya-ergo PRIVATE ${_strata_gpu_include_directories} include src/mm3 third_party/ggml)
+    target_link_libraries(maya-ergo PRIVATE strata_kernels_cpu strata_spec ${_strata_gpu_runtime_target}
+                                            ${_strata_gpu_blas_target})
+    target_compile_definitions(maya-ergo PRIVATE MAYA_DS4_IQ_ONLY)
+    if(STRATA_ENABLE_HIP AND STRATA_HIPBLASLT_AVAILABLE)
+      target_link_libraries(maya-ergo PRIVATE roc::hipblaslt)
+    endif()
     if(STRATA_BUILD_TESTS)
       # maya-mm3's EXL3 kernels against the scalar CPU reference (random matrices, no model): exl3_test's cases with
       # swigluoai, the Volta / Turing tensor-core tiles and the FP16 GEMM path before sm_80
