@@ -21,6 +21,8 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <fcntl.h>
+#include <unistd.h>
 #include <atomic>
 #include <thread>
 #include <chrono>
@@ -119,6 +121,8 @@ struct Geo {
 struct Src {
     const uint8_t* up = nullptr;
     const uint8_t* down = nullptr;
+    int fu = -1, fd = -1;          // their files (the pack's index) and offsets, for the load's pread path
+    uint64_t ou = 0, od = 0;
 };
 
 struct Layer {
@@ -340,6 +344,10 @@ struct Model::Impl {
             }
             l.src[(size_t) e].up = pk.data(*tu_e);
             l.src[(size_t) e].down = pk.data(*td_e);
+            l.src[(size_t) e].fu = tu_e->file;
+            l.src[(size_t) e].fd = td_e->file;
+            l.src[(size_t) e].ou = tu_e->off;
+            l.src[(size_t) e].od = td_e->off;
         }
         // the blob: up | down; the gate role reads up too (relu(u) relu(u), limit -1)
         l.lay = x3::ExpertLayout{};
@@ -369,6 +377,40 @@ struct Model::Impl {
     void assemble(const Layer& l, int e, uint8_t* dst) const {
         std::memcpy(dst, l.src[(size_t) e].up, l.up_bytes);
         std::memcpy(dst + l.lay.trellis[2], l.src[(size_t) e].down, l.down_bytes);
+    }
+
+    // the load's copies (VRAM residents, the pinned pool) read with pread and then dropped from the page cache: no
+    // page faults on the mapping, so no mmap-lock convoy and no mapped pages the kernel must evict under memory
+    // pressure (the mapped copy stalled at 56 GB of a 69-78 GB pool on 94 GB).  Falls back to the mapping on a failure.
+    // MAYA_ERGO_LOAD_MMAP=1: the mapping as before
+    std::vector<int> lfd;   // the pack's files opened for the load's reads
+    void open_load_files() {
+        if (const char* v = ::mm3::env("ERGO_LOAD_MMAP"); v != nullptr && std::atoi(v) != 0) return;
+        for (const std::string& f : pk.files) lfd.push_back(::open((pk.model_dir + "/" + f).c_str(), O_RDONLY | O_CLOEXEC));
+    }
+    void close_load_files() {
+        for (int f : lfd)
+            if (f >= 0) ::close(f);
+        lfd.clear();
+    }
+    bool pread_all(int fi, uint64_t off, uint8_t* dst, size_t n) const {
+        if (fi < 0 || (size_t) fi >= lfd.size() || lfd[(size_t) fi] < 0) return false;
+        const int f = lfd[(size_t) fi];
+        for (size_t got = 0; got < n;) {
+            const ssize_t r = ::pread(f, dst + got, n - got, (off_t) (off + got));
+            if (r <= 0) return false;
+            got += (size_t) r;
+        }
+        (void) ::posix_fadvise(f, (off_t) off, (off_t) n, POSIX_FADV_DONTNEED);
+        return true;
+    }
+    void load_copy(const Layer& l, int e, uint8_t* dst) const {
+        const Src& s = l.src[(size_t) e];
+        if (!lfd.empty() && pread_all(s.fu, s.ou, dst, l.up_bytes) &&
+            pread_all(s.fd, s.od, dst + l.lay.trellis[2], l.down_bytes))
+            return;
+        assemble(l, e, dst);
+        drop_src(l, e);
     }
 
     bool load(const Options& opt, std::string& err) {
@@ -592,6 +634,7 @@ struct Model::Impl {
         }
         st.vram_gb = (double) res_total / (1u << 30);
         st.all_gb = (double) all_total / (1u << 30);
+        open_load_files();
         // the resident blobs from the files: two pinned buffers in turn a GPU
         for (Dev& d : D) {
             CK(cudaSetDevice(d.id));
@@ -611,8 +654,7 @@ struct Model::Impl {
                 for (size_t s = 0; s < l.res_ids.size(); ++s, ++n) {
                     const int b = n & 1;
                     CK(cudaEventSynchronize(ev[b]));
-                    assemble(l, l.res_ids[s], pin[b]);
-                    drop_src(l, l.res_ids[s]);
+                    load_copy(l, l.res_ids[s], pin[b]);
                     CK(cudaMemcpyAsync(l.res_base + s * l.blob, pin[b], l.blob, cudaMemcpyHostToDevice, d.s));
                     CK(cudaEventRecord(ev[b], d.s));
                 }
@@ -692,8 +734,7 @@ struct Model::Impl {
                     th.emplace_back([&] {
                         for (size_t i; (i = next.fetch_add(1)) < nw;) {
                             const Layer& l = L[(size_t) cand[i].first];
-                            assemble(l, cand[i].second, l.host_blob[(size_t) cand[i].second]);
-                            drop_src(l, cand[i].second);
+                            load_copy(l, cand[i].second, l.host_blob[(size_t) cand[i].second]);
                         }
                     });
                 for (auto& t : th) t.join();
@@ -705,6 +746,7 @@ struct Model::Impl {
                                " s)" + (nw < cand.size() ? ", the rest from the model's files" : ""));
             }
         }
+        close_load_files();
         // peer access where the GPUs have it (the forward's hops)
         for (Dev& a : D)
             for (Dev& b : D) {
