@@ -259,6 +259,39 @@ struct Model::Impl {
     std::vector<XStat> xs;   // [layer * n_exp + expert]
     std::vector<std::vector<int>> prio;   // [layer]: experts in placement order (pack priority.txt; else by id)
     XStat& xstat(int li, int e) { return xs[(size_t) li * g.n_exp + e]; }
+    bool mask_router(int li, float* bias, std::string& err) const {
+        const char* path = ::mm3::env("ERGO_ONLY");
+        if (path == nullptr) return true;
+        std::ifstream f(path);
+        if (!f) {
+            err = std::string("MAYA_ERGO_ONLY ") + path + ": not readable";
+            return false;
+        }
+        for (std::string line; std::getline(f, line);) {
+            std::istringstream is(line);
+            int l2;
+            std::string lst;
+            if (!(is >> l2 >> lst) || l2 != li) continue;
+            std::vector<float> h((size_t) g.n_exp);
+            if (cudaMemcpy(h.data(), bias, h.size() * 4, cudaMemcpyDeviceToHost) != cudaSuccess) {
+                err = "router mask: copy failed";
+                return false;
+            }
+            std::vector<char> keep((size_t) g.n_exp, 0);
+            std::istringstream ls(lst);
+            for (std::string x; std::getline(ls, x, ',');) {
+                const int e = std::atoi(x.c_str());
+                if (e >= 0 && e < g.n_exp) keep[(size_t) e] = 1;
+            }
+            for (int e = 0; e < g.n_exp; ++e)
+                if (!keep[(size_t) e]) h[(size_t) e] = -1e30f;
+            if (cudaMemcpy(bias, h.data(), h.size() * 4, cudaMemcpyHostToDevice) != cudaSuccess) {
+                err = "router mask: copy failed";
+                return false;
+            }
+        }
+        return true;
+    }
     // the routing statistics as a TSV (see XStat): serve --profile-out after every request, and MAYA_ERGO_STATS
     // every MAYA_ERGO_STATS_EVERY s (default 120) and at shutdown, written to <path>.tmp then renamed
     bool write_stats(const std::string& path, std::string& err) const {
@@ -620,6 +653,7 @@ struct Model::Impl {
                 } else {
                     if (err.empty()) l.gate = upload_f32(pk, n + "ffn_gate_inp.weight", (size_t) g.n_exp * D1, ow, b, err);
                     if (err.empty()) l.bias = upload_f32(pk, n + "exp_probs_b.bias", (size_t) g.n_exp, ow, b, err);
+                    if (err.empty()) mask_router(li, l.bias, err);
                     if (err.empty()) l.pen = upload_f32(pk, n + "ffn_post_exp_norm.weight", (size_t) g.n_exp * D1, ow, b, err);
                     if (err.empty()) l.psn = upload_f32(pk, n + "ffn_post_shexp_norm.weight", D1, ow, b, err);
                     if (err.empty()) l.su = upload_gg(pk, n + "ffn_up_shexp.weight", ow, b, err);
