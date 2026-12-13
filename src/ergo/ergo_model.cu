@@ -259,6 +259,52 @@ struct Model::Impl {
     std::vector<XStat> xs;   // [layer * n_exp + expert]
     std::vector<std::vector<int>> prio;   // [layer]: experts in placement order (pack priority.txt; else by id)
     XStat& xstat(int li, int e) { return xs[(size_t) li * g.n_exp + e]; }
+    // the routing statistics as a TSV (see XStat): serve --profile-out after every request, and MAYA_ERGO_STATS
+    // every MAYA_ERGO_STATS_EVERY s (default 120) and at shutdown, written to <path>.tmp then renamed
+    bool write_stats(const std::string& path, std::string& err) const {
+    // the routing statistics (see Impl::XStat): a row a (layer, expert) that has a pick or a staging
+    std::ofstream f(path);
+    if (!f) {
+        err = path + ": cannot write";
+        return false;
+    }
+    const Impl& m = *this;
+    f << "layer\texpert\tplace\tpicks\tr1\tr2\tr3\tr4\tr5\tr6\tr7\tr8\tw_sum\tw_mean\tvram\tslot_hit\tpool_copy\t"
+         "file_read\tfile_ms\tpool_mb\n";
+    for (int li = 0; li < m.g.n_layers; ++li) {
+        const Layer& l = m.L[(size_t) li];
+        if (!l.moe) continue;
+        for (int e = 0; e < m.g.n_exp; ++e) {
+            const XStat& x = m.xs[(size_t) li * m.g.n_exp + e];
+            long long n = 0;
+            for (long long r : x.rank) n += r;
+            const char* place = l.res_slot[(size_t) e] >= 0                                   ? "vram"
+                                : !l.host_blob.empty() && l.host_blob[(size_t) e] != nullptr ? "pool"
+                                                                                               : "file";
+            f << li << '\t' << e << '\t' << place << '\t' << n;
+            for (long long r : x.rank) f << '\t' << r;
+            f << '\t' << x.wsum << '\t' << (n ? x.wsum / (double) n : 0.0) << '\t' << x.vram << '\t' << x.slot << '\t'
+              << x.pool << '\t' << x.file << '\t' << x.file_ms << '\t' << x.pool_mb << '\n';
+        }
+    }
+    if (!f) {
+        err = path + ": write failed";
+        return false;
+    }
+    return true;
+}
+    double stats_t = 0;
+    void stats_tick(bool force) {
+        const char* path = ::mm3::env("ERGO_STATS");
+        if (path == nullptr || xs.empty()) return;
+        const char* ev = ::mm3::env("ERGO_STATS_EVERY");
+        const double every = ev != nullptr ? std::atof(ev) : 120.0;
+        if (!force && now() - stats_t < every) return;
+        stats_t = now();
+        std::string err, tmp = std::string(path) + ".tmp";
+        if (!write_stats(tmp, err) || std::rename(tmp.c_str(), path) != 0)
+            std::fprintf(stderr, "maya-ergo: stats %s not written %s\n", path, err.c_str());
+    }
     int last_done = 0;
     int chunk_run = 0;
     std::vector<std::string> info, vram;
@@ -269,6 +315,7 @@ struct Model::Impl {
     int run_chunk() const { return chunk_run > 0 ? std::min(chunk_run, o.chunk) : o.chunk; }
 
     ~Impl() {
+        stats_tick(true);
         close_load_files();
         for (Dev& d : D) {
             cudaSetDevice(d.id);
@@ -1073,6 +1120,7 @@ struct Model::Impl {
 
     bool chunk(const int* ids, int T, int pos0, int want, float* logits, std::string& err) {
         ++fwd;
+        stats_tick(false);
         if (pos0 + T > o.max_ctx) {
             err = "the context is full (" + std::to_string(o.max_ctx) + ")";
             return false;
@@ -1194,38 +1242,7 @@ bool Model::draft_sampled(int, int, int, const DraftSampling&, const std::vector
     err = "maya-ergo: no DSpark draft";
     return false;
 }
-bool Model::save_profile(const std::string& path, std::string& err) const {
-    // the routing statistics (see Impl::XStat): a row a (layer, expert) that has a pick or a staging
-    std::ofstream f(path);
-    if (!f) {
-        err = path + ": cannot write";
-        return false;
-    }
-    const Impl& m = *p;
-    f << "layer\texpert\tplace\tpicks\tr1\tr2\tr3\tr4\tr5\tr6\tr7\tr8\tw_sum\tw_mean\tvram\tslot_hit\tpool_copy\t"
-         "file_read\tfile_ms\tpool_mb\n";
-    for (int li = 0; li < m.g.n_layers; ++li) {
-        const Layer& l = m.L[(size_t) li];
-        if (!l.moe) continue;
-        for (int e = 0; e < m.g.n_exp; ++e) {
-            const Impl::XStat& x = m.xs[(size_t) li * m.g.n_exp + e];
-            long long n = 0;
-            for (long long r : x.rank) n += r;
-            const char* place = l.res_slot[(size_t) e] >= 0                                   ? "vram"
-                                : !l.host_blob.empty() && l.host_blob[(size_t) e] != nullptr ? "pool"
-                                                                                               : "file";
-            f << li << '\t' << e << '\t' << place << '\t' << n;
-            for (long long r : x.rank) f << '\t' << r;
-            f << '\t' << x.wsum << '\t' << (n ? x.wsum / (double) n : 0.0) << '\t' << x.vram << '\t' << x.slot << '\t'
-              << x.pool << '\t' << x.file << '\t' << x.file_ms << '\t' << x.pool_mb << '\n';
-        }
-    }
-    if (!f) {
-        err = path + ": write failed";
-        return false;
-    }
-    return true;
-}
+bool Model::save_profile(const std::string& path, std::string& err) const { return p->write_stats(path, err); }
 bool Model::forward(const int* ids, int n, int pos0, int want, float* logits_out, std::string& err) {
     p->last_done = 0;
     want = std::min(want, n);
