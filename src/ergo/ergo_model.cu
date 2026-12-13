@@ -246,6 +246,19 @@ struct Model::Impl {
     std::vector<float> inv_freq;
     std::vector<float*> inv_dev;
     long long fwd = 0;
+    // routing statistics, a row a (layer, expert): picks by rank (1st .. 8th by router weight), the weights' sum,
+    // where the pick found the expert (VRAM resident / a staging slot already holding it / staged from the pinned
+    // pool / staged from the model's files) and the host time the file stagings took.  Written by save_profile
+    // (serve: --profile-out, after every request) as a TSV
+    struct XStat {
+        long long rank[8] = {0, 0, 0, 0, 0, 0, 0, 0};
+        double wsum = 0;
+        long long vram = 0, slot = 0, pool = 0, file = 0;
+        double file_ms = 0, pool_mb = 0;
+    };
+    std::vector<XStat> xs;   // [layer * n_exp + expert]
+    std::vector<std::vector<int>> prio;   // [layer]: experts in placement order (pack priority.txt; else by id)
+    XStat& xstat(int li, int e) { return xs[(size_t) li * g.n_exp + e]; }
     int last_done = 0;
     int chunk_run = 0;
     std::vector<std::string> info, vram;
@@ -594,6 +607,37 @@ struct Model::Impl {
             CK(cudaMallocHost(&d.top_h, (size_t) T * g.k_exp * sizeof(int)));
             if (L[0].dev == (int) di) CK(cudaMallocHost(&d.emb_h, (size_t) T * g.dim * sizeof(float)));
         }
+        // the placement order a layer: pack priority.txt ("<layer> e,e,..." - listed ones first, the rest by id after)
+        prio.assign((size_t) g.n_layers, {});
+        {
+            const char* pe = ::mm3::env("ERGO_PRIORITY");   // (MAYA_ERGO_PRIORITY: another file)
+            std::ifstream pf(pe != nullptr ? std::string(pe) : o.pack + "/priority.txt");
+            int np = 0;
+            for (std::string line; std::getline(pf, line);) {
+                std::istringstream is(line);
+                int li;
+                std::string lst;
+                if (!(is >> li >> lst) || li < 0 || li >= g.n_layers) continue;
+                std::istringstream ls(lst);
+                std::vector<char> seen((size_t) g.n_exp, 0);
+                for (std::string x; std::getline(ls, x, ',');) {
+                    const int e = std::atoi(x.c_str());
+                    if (e >= 0 && e < g.n_exp && !seen[(size_t) e]) {
+                        prio[(size_t) li].push_back(e);
+                        seen[(size_t) e] = 1;
+                    }
+                }
+                ++np;
+            }
+            for (int li = 0; li < g.n_layers; ++li) {
+                std::vector<char> seen((size_t) g.n_exp, 0);
+                for (int e : prio[(size_t) li]) seen[(size_t) e] = 1;
+                for (int e = 0; e < g.n_exp; ++e)
+                    if (!seen[(size_t) e]) prio[(size_t) li].push_back(e);
+            }
+            if (np > 0) info.push_back("placement: priority.txt (" + std::to_string(np) + " layers)");
+        }
+        xs.assign((size_t) g.n_layers * g.n_exp, XStat{});
         // the routed experts kept in VRAM while each GPU keeps reserve_gb free: round robin over its layers
         size_t res_total = 0, all_total = 0;
         for (Dev& d : D) {
@@ -623,9 +667,10 @@ struct Model::Impl {
                 l.res_slot.assign((size_t) g.n_exp, -1);
                 l.res_ids.clear();
                 if (nres[i] > 0 && !dalloc(d.id, l.res_base, (size_t) nres[i] * l.blob, err)) return false;
-                for (int sl = 0; sl < nres[i]; ++sl) {
-                    l.res_slot[(size_t) sl] = sl;
-                    l.res_ids.push_back(sl);
+                for (int sl = 0; sl < nres[i]; ++sl) {   // (the first nres of the layer's priority order)
+                    const int e = prio[(size_t) ml[i]][(size_t) sl];
+                    l.res_slot[(size_t) e] = sl;
+                    l.res_ids.push_back(e);
                 }
                 st.resident += nres[i];
                 res_total += (size_t) nres[i] * l.blob;
@@ -675,7 +720,7 @@ struct Model::Impl {
             size_t total = 0, most = 0;
             for (size_t li = 0; li < L.size(); ++li) {
                 if (!L[li].moe) continue;
-                for (int e = 0; e < g.n_exp; ++e)
+                for (int e : prio[li])   // (priority order: the pool takes the earlier ones first)
                     if (L[li].res_slot[(size_t) e] < 0) {
                         miss[li].push_back(e);
                         total += L[li].blob;
@@ -811,14 +856,20 @@ struct Model::Impl {
     }
 
     bool stage(const Layer& l, Dev& d, int e, int s, std::string& err) {
+        const int li = (int) (&l - L.data());
         if (!l.host_blob.empty() && l.host_blob[(size_t) e] != nullptr) {   // from the pinned pool: one DMA
             CK(cudaMemcpyAsync(d.stg + (size_t) s * d.slot_bytes, l.host_blob[(size_t) e], l.blob,
                                cudaMemcpyHostToDevice, d.s));
             ++st.staged;
+            ++xstat(li, e).pool;
+            xstat(li, e).pool_mb += (double) l.blob / 1e6;
             return true;
         }
         CK(cudaStreamSynchronize(d.s));   // (the pinned blob is free)
+        const double tf = now();
         assemble(l, e, d.pin);
+        ++xstat(li, e).file;
+        xstat(li, e).file_ms += (now() - tf) * 1e3;
         CK(cudaMemcpyAsync(d.stg + (size_t) s * d.slot_bytes, d.pin, l.blob, cudaMemcpyHostToDevice, d.s));
         ++st.staged;
         return true;
@@ -896,7 +947,8 @@ struct Model::Impl {
                     if (d.slot_owner[(size_t) s] != lid * 1024 + e) {
                         if (!stage(l, d, e, s, err)) return false;
                         d.slot_owner[(size_t) s] = lid * 1024 + e;
-                    }
+                    } else
+                        ++xstat(lid, e).slot;
                     d.slot_used[(size_t) s] = fwd;
                 }
             }
@@ -956,6 +1008,8 @@ struct Model::Impl {
             if (!matmul(l.sd, d.g, d.h16, T, d.sh, d, err)) return false;
             k::rms(d.sh, l.psn, T, g.dim, g.eps, d.sh, nullptr, d.s);
             CK(cudaMemcpyAsync(d.top_h, d.top, (size_t) T * g.k_exp * 4, cudaMemcpyDeviceToHost, d.s));
+            std::vector<float> wh((size_t) T * g.k_exp);
+            CK(cudaMemcpyAsync(wh.data(), d.w, wh.size() * 4, cudaMemcpyDeviceToHost, d.s));
             CK(cudaStreamSynchronize(d.s));
             const std::vector<int> top(d.top_h, d.top_h + (size_t) T * g.k_exp);
             for (int e : top)
@@ -964,6 +1018,21 @@ struct Model::Impl {
                     return false;
                 }
             st.profiled += (long) top.size();
+            for (int t = 0; t < T; ++t) {   // (rank by weight within the token's picks)
+                const int K = g.k_exp;
+                std::vector<int> ord((size_t) K);
+                for (int i = 0; i < K; ++i) ord[(size_t) i] = i;
+                std::sort(ord.begin(), ord.end(), [&](int a, int b) {
+                    return wh[(size_t) t * K + a] > wh[(size_t) t * K + b];
+                });
+                for (int r = 0; r < K && r < 8; ++r) {
+                    const int i = ord[(size_t) r], e = top[(size_t) t * K + i];
+                    XStat& x = xstat(li, e);
+                    ++x.rank[r];
+                    x.wsum += wh[(size_t) t * K + i];
+                    if (l.res_slot[(size_t) e] >= 0) ++x.vram;
+                }
+            }
             if (!experts(l, d, T, top, err)) return false;
             ek::expert_norm(d.y, d.invrow, d.top, l.pen, T, g.k_exp, g.dim, g.eps, d.s);
             k::moe_combine(nullptr, d.y, d.invrow, d.w, d.sh, T, g.k_exp, g.dim, g.scale, d.ao, d.s);
@@ -1119,7 +1188,38 @@ bool Model::draft_sampled(int, int, int, const DraftSampling&, const std::vector
     err = "maya-ergo: no DSpark draft";
     return false;
 }
-bool Model::save_profile(const std::string&, std::string&) const { return true; }
+bool Model::save_profile(const std::string& path, std::string& err) const {
+    // the routing statistics (see Impl::XStat): a row a (layer, expert) that has a pick or a staging
+    std::ofstream f(path);
+    if (!f) {
+        err = path + ": cannot write";
+        return false;
+    }
+    const Impl& m = *p;
+    f << "layer\texpert\tplace\tpicks\tr1\tr2\tr3\tr4\tr5\tr6\tr7\tr8\tw_sum\tw_mean\tvram\tslot_hit\tpool_copy\t"
+         "file_read\tfile_ms\tpool_mb\n";
+    for (int li = 0; li < m.g.n_layers; ++li) {
+        const Layer& l = m.L[(size_t) li];
+        if (!l.moe) continue;
+        for (int e = 0; e < m.g.n_exp; ++e) {
+            const Impl::XStat& x = m.xs[(size_t) li * m.g.n_exp + e];
+            long long n = 0;
+            for (long long r : x.rank) n += r;
+            const char* place = l.res_slot[(size_t) e] >= 0                                   ? "vram"
+                                : !l.host_blob.empty() && l.host_blob[(size_t) e] != nullptr ? "pool"
+                                                                                               : "file";
+            f << li << '\t' << e << '\t' << place << '\t' << n;
+            for (long long r : x.rank) f << '\t' << r;
+            f << '\t' << x.wsum << '\t' << (n ? x.wsum / (double) n : 0.0) << '\t' << x.vram << '\t' << x.slot << '\t'
+              << x.pool << '\t' << x.file << '\t' << x.file_ms << '\t' << x.pool_mb << '\n';
+        }
+    }
+    if (!f) {
+        err = path + ": write failed";
+        return false;
+    }
+    return true;
+}
 bool Model::forward(const int* ids, int n, int pos0, int want, float* logits_out, std::string& err) {
     p->last_done = 0;
     want = std::min(want, n);
