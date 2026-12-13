@@ -259,6 +259,24 @@ struct Model::Impl {
     std::vector<XStat> xs;   // [layer * n_exp + expert]
     std::vector<std::vector<int>> prio;   // [layer]: experts in placement order (pack priority.txt; else by id)
     XStat& xstat(int li, int e) { return xs[(size_t) li * g.n_exp + e]; }
+    static float ffn_scale() {
+        static const float v = [] {
+            const char* e = ::mm3::env("ERGO_FFN_SCALE");
+            const float f = e != nullptr ? (float) std::atof(e) : 0.25f;
+            return f > 0.0f ? f : 1.0f;
+        }();
+        return v;
+    }
+    static void scale_dev(float* p, size_t n, float sc, std::string& err) {
+        if (sc == 1.0f) return;
+        std::vector<float> h(n);
+        if (cudaMemcpy(h.data(), p, n * 4, cudaMemcpyDeviceToHost) != cudaSuccess) {
+            err = "ffn scale: copy failed";
+            return;
+        }
+        for (float& x : h) x *= sc;
+        if (cudaMemcpy(p, h.data(), n * 4, cudaMemcpyHostToDevice) != cudaSuccess) err = "ffn scale: copy failed";
+    }
     bool mask_router(int li, float* bias, std::string& err) const {
         const char* path = ::mm3::env("ERGO_ONLY");
         if (path == nullptr) return true;
@@ -641,6 +659,7 @@ struct Model::Impl {
                 if (err.empty()) l.pan = upload_f32(pk, n + "post_attention_norm.weight", D1, ow, b, err);
                 if (err.empty()) l.ars = upload_f32(pk, n + "attn_resid_scale.weight", D1, ow, b, err);
                 if (err.empty()) l.fn = upload_f32(pk, n + "ffn_norm.weight", D1, ow, b, err);
+                if (err.empty()) scale_dev(l.fn, D1, ffn_scale(), err);
                 if (err.empty()) l.pfn = upload_f32(pk, n + "post_ffw_norm.weight", D1, ow, b, err);
                 if (err.empty()) l.frs = upload_f32(pk, n + "ffn_resid_scale.weight", D1, ow, b, err);
                 if (err.empty()) l.q = upload_gg(pk, n + "attn_q.weight", ow, b, err);
@@ -652,6 +671,7 @@ struct Model::Impl {
                     if (err.empty()) l.down = upload_gg(pk, n + "ffn_down.weight", ow, b, err);
                 } else {
                     if (err.empty()) l.gate = upload_f32(pk, n + "ffn_gate_inp.weight", (size_t) g.n_exp * D1, ow, b, err);
+                    if (err.empty()) scale_dev(l.gate, (size_t) g.n_exp * D1, 1.0f / ffn_scale(), err);
                     if (err.empty()) l.bias = upload_f32(pk, n + "exp_probs_b.bias", (size_t) g.n_exp, ow, b, err);
                     if (err.empty()) mask_router(li, l.bias, err);
                     if (err.empty()) l.pen = upload_f32(pk, n + "ffn_post_exp_norm.weight", (size_t) g.n_exp * D1, ow, b, err);
