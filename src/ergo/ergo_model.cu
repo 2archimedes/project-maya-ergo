@@ -194,6 +194,7 @@ x3::Mat upload_gg(const Pack& pk, const std::string& name, std::vector<void*>& o
         err = name + ": copy failed";
         return m;
     }
+    mm3::os::drop_mapped(pk.data(*t), t->bytes);   // (on the GPU now: its file pages let go, as the experts)
     m.raw = d;
     return m;
 }
