@@ -352,6 +352,19 @@ struct Model::Impl {
         l.blob = up(u0->bytes) + up(d0->bytes);
         return true;
     }
+    // the source pages of an expert copied to VRAM or the pinned pool let go (as maya-mm3: the load would otherwise
+    // keep the whole model in the page cache beside the pool and thrash).  MAYA_MM3_LOAD_DROP_PAGES=0: kept
+    void drop_src(const Layer& l, int e) const {
+        static const bool on = [] {
+            const char* v = ::mm3::env("MM3_LOAD_DROP_PAGES");
+            return v == nullptr || std::atoi(v) != 0;
+        }();
+        if (!on) return;
+        const Src& s = l.src[(size_t) e];
+        if (s.up) os::drop_mapped(s.up, l.up_bytes);
+        if (s.down) os::drop_mapped(s.down, l.down_bytes);
+    }
+
     void assemble(const Layer& l, int e, uint8_t* dst) const {
         std::memcpy(dst, l.src[(size_t) e].up, l.up_bytes);
         std::memcpy(dst + l.lay.trellis[2], l.src[(size_t) e].down, l.down_bytes);
@@ -598,6 +611,7 @@ struct Model::Impl {
                     const int b = n & 1;
                     CK(cudaEventSynchronize(ev[b]));
                     assemble(l, l.res_ids[s], pin[b]);
+                    drop_src(l, l.res_ids[s]);
                     CK(cudaMemcpyAsync(l.res_base + s * l.blob, pin[b], l.blob, cudaMemcpyHostToDevice, d.s));
                     CK(cudaEventRecord(ev[b], d.s));
                 }
@@ -674,6 +688,7 @@ struct Model::Impl {
                         for (size_t i; (i = next.fetch_add(1)) < nw;) {
                             const Layer& l = L[(size_t) cand[i].first];
                             assemble(l, cand[i].second, l.host_blob[(size_t) cand[i].second]);
+                            drop_src(l, cand[i].second);
                         }
                     });
                 for (auto& t : th) t.join();
