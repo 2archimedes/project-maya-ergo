@@ -643,10 +643,14 @@ struct Model::Impl {
                 for (size_t li = 0; li < L.size(); ++li)
                     if (r < miss[li].size()) cand.push_back({(int) li, miss[li][r]});
             const double tram = (double) os::ram_total();
-            const double head = tram > 0 ? std::min(16.0, std::max(4.0, tram / 10.0 / (1u << 30))) * (1u << 30)
-                                         : 8.0 * (1u << 30);
+            // headroom: a fifth of the RAM, 8-24 GB (a tenth, as maya-mm3, left the kernel too little beside a 78 GB
+            // pool on 94 GB: the pool's page faults stalled on reclaim).  MAYA_ERGO_POOL_GB: the pool's size cap
+            const double head = tram > 0 ? std::min(24.0, std::max(8.0, tram / 5.0 / (1u << 30))) * (1u << 30)
+                                         : 16.0 * (1u << 30);
             const double avail = (double) os::ram_avail();   // (the page cache counts: the mapped files can be read again)
-            const double budget = avail > 0 ? avail - head : (double) total;
+            double budget = avail > 0 ? avail - head : (double) total;
+            if (const char* pg = ::mm3::env("ERGO_POOL_GB"))
+                budget = std::min(budget, std::atof(pg) * (1u << 30));
             size_t want = 0, nw = 0;
             for (; nw < cand.size(); ++nw) {
                 const size_t b = L[(size_t) cand[nw].first].blob;
