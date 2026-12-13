@@ -269,6 +269,7 @@ struct Model::Impl {
     int run_chunk() const { return chunk_run > 0 ? std::min(chunk_run, o.chunk) : o.chunk; }
 
     ~Impl() {
+        close_load_files();
         for (Dev& d : D) {
             cudaSetDevice(d.id);
             cudaDeviceSynchronize();
@@ -406,7 +407,7 @@ struct Model::Impl {
             if (f >= 0) ::close(f);
         lfd.clear();
     }
-    bool pread_all(int fi, uint64_t off, uint8_t* dst, size_t n) const {
+    bool pread_all(int fi, uint64_t off, uint8_t* dst, size_t n, bool drop = true) const {
         if (fi < 0 || (size_t) fi >= lfd.size() || lfd[(size_t) fi] < 0) return false;
         const int f = lfd[(size_t) fi];
         for (size_t got = 0; got < n;) {
@@ -414,7 +415,7 @@ struct Model::Impl {
             if (r <= 0) return false;
             got += (size_t) r;
         }
-        (void) ::posix_fadvise(f, (off_t) off, (off_t) n, POSIX_FADV_DONTNEED);
+        if (drop) (void) ::posix_fadvise(f, (off_t) off, (off_t) n, POSIX_FADV_DONTNEED);
         return true;
     }
     void load_copy(const Layer& l, int e, uint8_t* dst) const {
@@ -791,7 +792,7 @@ struct Model::Impl {
                                " s)" + (nw < cand.size() ? ", the rest from the model's files" : ""));
             }
         }
-        close_load_files();
+        // (the files stay open: stage() reads the experts outside VRAM and the pool with pread)
         // peer access where the GPUs have it (the forward's hops)
         for (Dev& a : D)
             for (Dev& b : D) {
@@ -867,7 +868,12 @@ struct Model::Impl {
         }
         CK(cudaStreamSynchronize(d.s));   // (the pinned blob is free)
         const double tf = now();
-        assemble(l, e, d.pin);
+        {
+            const Src& sr = l.src[(size_t) e];
+            if (lfd.empty() || !pread_all(sr.fu, sr.ou, d.pin, l.up_bytes, false) ||
+                !pread_all(sr.fd, sr.od, d.pin + l.lay.trellis[2], l.down_bytes, false))
+                assemble(l, e, d.pin);
+        }
         ++xstat(li, e).file;
         xstat(li, e).file_ms += (now() - tf) * 1e3;
         CK(cudaMemcpyAsync(d.stg + (size_t) s * d.slot_bytes, d.pin, l.blob, cudaMemcpyHostToDevice, d.s));
