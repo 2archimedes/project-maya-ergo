@@ -1,0 +1,3 @@
+FROM maya-build:latest
+COPY . /src
+WORKDIR /src

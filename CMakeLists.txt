@@ -892,7 +892,7 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     endif()
     # maya-ergo: Amazon Ergo (tools/ergo/pack_gguf.py) behind maya-mm3's Model interface - mm3_main.cpp and the mm3
     # kernels as they are, src/ergo/ergo_model.cu instead of mm3_model.cu
-    add_executable(maya-ergo src/mm3/mm3_main.cpp src/ergo/ergo_model.cu src/ergo/ergo_kernels.cu src/mm3/mm3_kernels.cu
+    add_executable(maya-ergo src/mm3/mm3_main.cpp src/ergo/ergo_model.cu src/ergo/ergo_kernels.cu src/ergo/ergo_gv.cu src/mm3/mm3_kernels.cu
                              src/mm3/mm3_cpu.cpp src/mm3/mm3_host.cpp ${_mm3_nv_sources} ${_mm3_gguf_sources}
                              ${_mm3_gguf_cpu_sources})
     target_include_directories(maya-ergo PRIVATE ${_strata_gpu_include_directories} include src/mm3 third_party/ggml)
@@ -904,6 +904,15 @@ if(STRATA_ENABLE_CUDA OR STRATA_ENABLE_HIP)
     target_include_directories(ergo-cpu-bench PRIVATE include src third_party/ggml)
     target_link_libraries(ergo-cpu-bench PRIVATE strata_kernels_cpu)
     target_compile_definitions(ergo-cpu-bench PRIVATE MAYA_DS4_IQ_ONLY)
+    # (the dense Q8_0 GEMVs: maya's mv against ergo_gv's on Ergo's shapes - tools/ergo/gv_bench.cu)
+    set_source_files_properties(tools/ergo/gv_bench.cu PROPERTIES LANGUAGE HIP)
+    add_executable(ergo-gv-bench tools/ergo/gv_bench.cu src/ergo/ergo_gv.cu src/mm3/mm3_exl3.cu ${_mm3_gguf_sources})
+    target_include_directories(ergo-gv-bench PRIVATE ${_strata_gpu_include_directories} include src/mm3 third_party/ggml)
+    target_link_libraries(ergo-gv-bench PRIVATE strata_kernels_cpu ${_strata_gpu_runtime_target} ${_strata_gpu_blas_target})
+    if(STRATA_ENABLE_HIP AND STRATA_HIPBLASLT_AVAILABLE)
+      target_link_libraries(ergo-gv-bench PRIVATE roc::hipblaslt)
+    endif()
+    target_compile_definitions(ergo-gv-bench PRIVATE MAYA_DS4_IQ_ONLY)
     if(STRATA_ENABLE_HIP AND STRATA_HIPBLASLT_AVAILABLE)
       target_link_libraries(maya-ergo PRIVATE roc::hipblaslt)
     endif()
