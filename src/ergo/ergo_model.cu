@@ -32,6 +32,11 @@
 #include <cstring>
 #include <fstream>
 #include <future>
+#include <condition_variable>
+#include <functional>
+#include <mutex>
+#include <pthread.h>
+#include <sched.h>
 #include <memory>
 #include <sstream>
 #include <string>
@@ -52,6 +57,99 @@
 
 namespace mm3 {
 namespace x3 = strata::mm3::exl3;
+
+// maya-ergo's CPU lane threads: one a physical core (the first logical CPU of each core, both sockets - the IQ experts'
+// dots are compute bound: tools/ergo/cpu_bench.cpp measured 28 threads pinned so at 0.60-0.65 ms an Ergo expert, the
+// same threads unpinned 0.81-1.03 ms, hyperthreads no faster), pinned unless MAYA_ERGO_CPU_PIN=0.  A job runs on the
+// workers (the caller waits); between jobs the workers spin briefly, then sleep.
+class ErgoPool {
+public:
+    ErgoPool(int n, bool pin_threads) {
+        std::vector<int> cpus = pin_threads ? cores() : std::vector<int>{};
+        if (n <= 0) n = cpus.empty() ? std::max(1, (int) std::thread::hardware_concurrency() / 2) : (int) cpus.size();
+        pinned_ = !cpus.empty();
+        for (int i = 0; i < n; ++i)
+            th_.emplace_back([this, i, cpus] {
+                if (!cpus.empty()) {
+                    cpu_set_t set;
+                    CPU_ZERO(&set);
+                    CPU_SET(cpus[(size_t) i % cpus.size()], &set);
+                    pthread_setaffinity_np(pthread_self(), sizeof set, &set);
+                }
+                work();
+            });
+    }
+    ~ErgoPool() {
+        {
+            std::lock_guard<std::mutex> g(m_);
+            quit_ = true;
+            gen_.fetch_add(1);
+        }
+        cv_.notify_all();
+        for (auto& t : th_) t.join();
+    }
+    int threads() const { return (int) th_.size(); }
+    bool pinned() const { return pinned_; }
+    void parallel_for(int n, const std::function<void(int)>& f) {
+        if (n <= 0) return;
+        f_ = &f;
+        n_ = n;
+        next_.store(0);
+        done_.store(0);
+        {
+            std::lock_guard<std::mutex> g(m_);
+            gen_.fetch_add(1, std::memory_order_release);
+        }
+        cv_.notify_all();
+        while (done_.load(std::memory_order_acquire) < (int) th_.size()) std::this_thread::yield();
+    }
+    // the first logical CPU of each physical core this process may run on (sysfs topology)
+    static std::vector<int> cores() {
+        cpu_set_t allowed;
+        CPU_ZERO(&allowed);
+        if (sched_getaffinity(0, sizeof allowed, &allowed) != 0) return {};
+        std::vector<int> out;
+        for (int c = 0; c < CPU_SETSIZE; ++c) {
+            if (!CPU_ISSET(c, &allowed)) continue;
+            std::ifstream f("/sys/devices/system/cpu/cpu" + std::to_string(c) + "/topology/thread_siblings_list");
+            std::string sib;
+            if (!(f >> sib)) {
+                out.push_back(c);
+                continue;
+            }
+            const int first = std::atoi(sib.c_str());   // ("0,28" or "0-1": the lowest first)
+            if (first == c) out.push_back(c);
+        }
+        return out;
+    }
+
+private:
+    void work() {
+        int seen = 0;
+        for (;;) {
+            int spins = 0;
+            while (gen_.load(std::memory_order_acquire) == seen) {
+                if (++spins < 20000) {
+                    std::this_thread::yield();
+                    continue;
+                }
+                std::unique_lock<std::mutex> lk(m_);
+                cv_.wait(lk, [&] { return gen_.load() != seen; });
+            }
+            seen = gen_.load(std::memory_order_acquire);
+            if (quit_) return;
+            for (int j; (j = next_.fetch_add(1)) < n_;) (*f_)(j);
+            done_.fetch_add(1, std::memory_order_release);
+        }
+    }
+    std::vector<std::thread> th_;
+    std::mutex m_;
+    std::condition_variable cv_;
+    std::atomic<int> gen_{0}, next_{0}, done_{0};
+    int n_ = 0;
+    const std::function<void(int)>* f_ = nullptr;
+    bool quit_ = false, pinned_ = false;
+};
 namespace ek = ::ergo::k;
 
 #define CK(call)                                                                       \
@@ -378,7 +476,7 @@ struct Model::Impl {
     // computed on the CPU lane from the pinned pool (ggml-cpu's dots, relu^2 between) while the GPU computes the
     // resident ones - instead of a DMA each into a staging slot.  Threads: --cpu-threads N (N - 1 workers besides the
     // caller), else one a physical core (CpuLane::auto_workers).  Off by default.
-    std::unique_ptr<CpuLane> lane;
+    std::unique_ptr<ErgoPool> lane;
     std::vector<strata::ds4::gguf::IqCpu> cfmt;   // [layer]
     int cpu_thr = -2, cpu_max_t = 0;
     long long fast_tok_layers = 0;   // (the fast decode's MoE blocks)
@@ -1033,12 +1131,14 @@ struct Model::Impl {
                 if (ok) {
                     const char* mt = ::mm3::env("ERGO_CPU_MAX_T");
                     cpu_max_t = std::max(1, mt != nullptr ? std::atoi(mt) : 4);
-                    const int workers = cpu_thr > 0 ? cpu_thr - 1 : CpuLane::auto_workers();
-                    lane = std::make_unique<CpuLane>(workers, g.dim, g.ff, 0.0f, 0.0f);
+                    const char* pe = ::mm3::env("ERGO_CPU_PIN");
+                    const bool pin_on = pe == nullptr || std::atoi(pe) != 0;
+                    lane = std::make_unique<ErgoPool>(cpu_thr > 0 ? cpu_thr : 0, pin_on);
                     CK(cudaMallocHost(&cpu_x, (size_t) cpu_max_t * g.dim * sizeof(float)));
                     CK(cudaMallocHost(&cpu_y, (size_t) cpu_max_t * g.k_exp * g.dim * sizeof(float)));
                     info.push_back("CPU lane: the pooled experts of a forward of at most " + std::to_string(cpu_max_t) +
-                                   " tokens on " + std::to_string(lane->threads()) + " threads (MAYA_ERGO_CPU)");
+                                   " tokens on " + std::to_string(lane->threads()) + " threads, " +
+                                   (lane->pinned() ? "one a physical core (pinned)" : "unpinned") + " (MAYA_ERGO_CPU)");
                 }
             }
         }
