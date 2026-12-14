@@ -499,6 +499,28 @@ void moe_down(const x3::MoeArgs& a, const float* h, const float* sh_out, float* 
     check("moe_down");
 }
 
+void moe_rows(const x3::MoeArgs& a, const float* x, float* part, cudaStream_t s) {
+    if (!geometry("moe_rows", a.k, a.n_embd, a.n_ff)) return;
+    Scratch* sc = scratch(s);
+    iq::Args ia;
+    if (sc == nullptr || part == nullptr || !iq_args(a.lay, a.n_embd, a.n_ff, a.limit, ia, "moe_rows")) return;
+    act(x, (size_t) a.n_embd, 1, a.n_embd, sc->xq, sc->xd, s);
+    ia.plan_ptr = a.plan_ptr;
+    ia.h = sc->h;
+    ia.xq = sc->xq;
+    ia.xd = sc->xd;
+    if (!iq::gate_up(ia, a.k, 1, s)) {
+        fail("moe_rows: gate/up not covered");
+        return;
+    }
+    act(sc->h, (size_t) a.n_ff, a.k, a.n_ff, sc->hq, sc->hd, s);
+    ia.part = part;
+    ia.hq = sc->hq;
+    ia.hd = sc->hd;
+    if (!iq::down(ia, a.k, 1, s)) fail("moe_rows: down not covered");
+    check("moe_rows");
+}
+
 bool win_experts(const x3::WinArgs& a, cudaStream_t s) {
     if (a.T < 1 || a.T > kMaxEnt || !geometry("win_experts", a.k, a.n_embd, a.n_ff) || a.h == nullptr ||
         a.part == nullptr || a.out == nullptr) {

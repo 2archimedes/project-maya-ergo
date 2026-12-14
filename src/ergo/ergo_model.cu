@@ -164,6 +164,13 @@ struct Dev {
           *g = nullptr, *logit = nullptr, *w = nullptr, *y = nullptr, *sh = nullptr, *lg = nullptr;
     uint16_t *xn16 = nullptr, *att16 = nullptr, *h16 = nullptr;
     int *pos = nullptr, *top = nullptr, *rowidx = nullptr, *invrow = nullptr, *bounds = nullptr;
+    // the fast decode (one token): the router's side stream, its input's event; the plan (8 blob pointers) pinned and on
+    // the device; the routing's weights pinned; the identity rows 0..7 (expert_norm / moe_combine's inv)
+    cudaStream_t s2 = nullptr;
+    cudaEvent_t ev_x = nullptr;
+    unsigned long long *plan_h = nullptr, *plan_d = nullptr;
+    float* w_h = nullptr;
+    int* inv_id = nullptr;
 };
 
 // a GGUF matrix onto the device as stored ([n][k] in a ggml block type)
@@ -373,6 +380,7 @@ struct Model::Impl {
     std::unique_ptr<CpuLane> lane;
     std::vector<strata::ds4::gguf::IqCpu> cfmt;   // [layer]
     int cpu_thr = -2, cpu_max_t = 0;
+    long long fast_tok_layers = 0;   // (the fast decode's MoE blocks)
     float* cpu_x = nullptr;   // pinned [cpu_max_t][dim]
     float* cpu_y = nullptr;   // pinned [cpu_max_t * k_exp][dim]
     std::string tkey, tfile;
@@ -574,8 +582,9 @@ struct Model::Impl {
         const double t0 = now();
         o = opt;
         // (v1: the prompt path for every forward, one conversation; the rest of maya-mm3's machinery not here)
-        if (o.fast_decode) info.push_back("NOTE: maya-ergo v1: tokens on the prompt path (no fast decode yet)");
-        o.fast_decode = false;
+        if (o.fast_decode)
+            info.push_back("NOTE: fast decode: a one-token forward's routed experts on the decode kernels, one routing wait a "
+                           "layer (--no-fast-decode: the prompt path)");
         if (o.dspark) info.push_back("NOTE: maya-ergo v1: no DSpark draft");
         o.dspark = false;
         o.vision = false;
@@ -753,6 +762,16 @@ struct Model::Impl {
             }
             CK(cudaMallocHost(&d.pos_h, (size_t) T * sizeof(int)));
             CK(cudaMallocHost(&d.top_h, (size_t) T * g.k_exp * sizeof(int)));
+            if (o.fast_decode) {
+                CK(cudaStreamCreateWithFlags(&d.s2, cudaStreamNonBlocking));
+                CK(cudaEventCreateWithFlags(&d.ev_x, cudaEventDisableTiming));
+                CK(cudaMallocHost(&d.plan_h, 16 * sizeof(unsigned long long)));
+                CK(cudaMallocHost(&d.w_h, (size_t) g.k_exp * sizeof(float)));
+                if (!dalloc(d.id, d.plan_d, 16, err) || !dalloc(d.id, d.inv_id, (size_t) g.k_exp, err)) return false;
+                std::vector<int> id((size_t) g.k_exp);
+                for (int i = 0; i < g.k_exp; ++i) id[(size_t) i] = i;
+                CK(cudaMemcpy(d.inv_id, id.data(), id.size() * 4, cudaMemcpyHostToDevice));
+            }
             if (L[0].dev == (int) di) CK(cudaMallocHost(&d.emb_h, (size_t) T * g.dim * sizeof(float)));
         }
         // the placement order a layer: pack priority.txt ("<layer> e,e,..." - listed ones first, the rest by id after)
@@ -1317,6 +1336,147 @@ struct Model::Impl {
         });
     }
 
+    // the fast decode's MoE block of one token (d.xn: the FFN input; -> d.ao): the router on the side stream while the
+    // shared expert runs, one wait for its 8 picks; the plan - resident blobs in VRAM, the others staged into slots,
+    // or (MAYA_ERGO_CPU) the pooled ones on the CPU lane - and the 8 raw rows on the decode kernels (mm3_gguf's
+    // moe_rows, the CPU's rows copied in), then expert_norm and moe_combine as the prompt path
+    bool moe_token(Layer& l, Dev& d, int li, std::string& err) {
+        const int K = g.k_exp;
+        CK(cudaEventRecord(d.ev_x, d.s));
+        CK(cudaStreamWaitEvent(d.s2, d.ev_x, 0));
+        k::rows_dot(l.gate, g.n_exp, g.dim, d.xn, 1, d.logit, d.s2);
+        k::route(d.logit, l.bias, 1, g.n_exp, K, d.top, d.w, d.s2);
+        CK(cudaMemcpyAsync(d.top_h, d.top, (size_t) K * 4, cudaMemcpyDeviceToHost, d.s2));
+        CK(cudaMemcpyAsync(d.w_h, d.w, (size_t) K * 4, cudaMemcpyDeviceToHost, d.s2));
+        const bool want_cpu = lane && cpu_max_t >= 1 && !l.host_blob.empty();
+        if (want_cpu) CK(cudaMemcpyAsync(cpu_x, d.xn, (size_t) g.dim * 4, cudaMemcpyDeviceToHost, d.s2));
+        // the shared expert into sh, its own norm (the main stream, meanwhile)
+        std::string e2;
+        if (!matmul(l.su, d.xn, d.xn16, 1, d.g, d, e2)) {
+            err = e2;
+            return false;
+        }
+        ek::relu2(d.g, (size_t) g.ff_shared, d.g, d.h16, d.s);
+        if (!matmul(l.sd, d.g, d.h16, 1, d.sh, d, err)) return false;
+        k::rms(d.sh, l.psn, 1, g.dim, g.eps, d.sh, nullptr, d.s);
+        const double ts = now();
+        CK(cudaStreamSynchronize(d.s2));
+        st.t_sync += now() - ts;
+        int top[8];
+        float wh[8];
+        std::memcpy(top, d.top_h, (size_t) K * 4);
+        std::memcpy(wh, d.w_h, (size_t) K * 4);
+        for (int i = 0; i < K; ++i)
+            if (top[i] < 0 || top[i] >= g.n_exp) {
+                err = "layer " + std::to_string(li) + ": routed to expert " + std::to_string(top[i]) + " (non-finite router?)";
+                return false;
+            }
+        st.profiled += K;
+        {   // (the stats: rank by weight)
+            int ord[8];
+            for (int i = 0; i < K; ++i) ord[i] = i;
+            std::sort(ord, ord + K, [&](int a, int b) { return wh[a] > wh[b]; });
+            for (int r = 0; r < K; ++r) {
+                const int e = top[ord[r]];
+                XStat& x = xstat(li, e);
+                ++x.rank[r];
+                x.wsum += wh[ord[r]];
+                if (l.res_slot[(size_t) e] >= 0) ++x.vram;
+            }
+        }
+        // the plan
+        const long long lid = li;
+        unsigned long long* ph = d.plan_h;
+        std::vector<int> cpu_i;
+        char busy[64] = {0};
+        for (int i = 0; i < K; ++i) {
+            const int e = top[i];
+            if (l.res_slot[(size_t) e] >= 0) {
+                ph[i] = (unsigned long long) (l.res_base + (size_t) l.res_slot[(size_t) e] * l.blob);
+                continue;
+            }
+            if (want_cpu && l.host_blob[(size_t) e] != nullptr) {
+                ph[i] = 0;
+                cpu_i.push_back(i);
+                ++xstat(lid, e).cpu;
+                continue;
+            }
+            int at = -1;
+            for (int sl = 0; sl < d.n_slots; ++sl)
+                if (d.slot_owner[(size_t) sl] == lid * 1024 + e && !(sl < 64 && busy[sl])) at = sl;
+            if (at >= 0) {
+                ++xstat(lid, e).slot;
+            } else {
+                for (int sl = 0; sl < d.n_slots && sl < 64; ++sl)
+                    if (!busy[sl] && (at < 0 || d.slot_used[(size_t) sl] < d.slot_used[(size_t) at])) at = sl;
+                if (!stage(l, d, e, at, err)) return false;
+                d.slot_owner[(size_t) at] = lid * 1024 + e;
+            }
+            if (at < 64) busy[at] = 1;
+            d.slot_used[(size_t) at] = fwd;
+            ph[i] = (unsigned long long) (d.stg + (size_t) at * d.slot_bytes);
+        }
+        CK(cudaMemcpyAsync(d.plan_d, ph, (size_t) K * sizeof(unsigned long long), cudaMemcpyHostToDevice, d.s));
+        x3::MoeArgs a;
+        a.plan_ptr = d.plan_d;
+        a.lay = l.lay;
+        a.k = K;
+        a.n_embd = g.dim;
+        a.n_ff = g.ff;
+        a.limit = -1.0f;   // (relu(u)^2: the gate role reads up)
+        gg::moe_rows(a, d.xn, d.y, d.s);
+        if (!cpu_i.empty()) {   // the CPU lane's rows while the GPU runs the others'
+            const double tl = now();
+            cpu_token(l, top, cpu_i);
+            st.t_lane += now() - tl;
+            st.cpu_experts += (long) cpu_i.size();
+            for (int i : cpu_i)
+                CK(cudaMemcpyAsync(d.y + (size_t) i * g.dim, cpu_y + (size_t) i * g.dim, (size_t) g.dim * 4,
+                                   cudaMemcpyHostToDevice, d.s));
+            // (cpu_y is rewritten by the next MoE layer's CPU rows only after its routing wait, which follows this
+            //  layer's copies on the main stream)
+        }
+        ek::expert_norm(d.y, d.inv_id, d.top, l.pen, 1, K, g.dim, g.eps, d.s);
+        k::moe_combine(nullptr, d.y, d.inv_id, d.w, d.sh, 1, K, g.dim, g.scale, d.ao, d.s);
+        ++fast_tok_layers;
+        return true;
+    }
+
+    // the CPU lane's rows of one token's picks cpu_i (indices into top): relu^2(x Wup) Wdown into cpu_y row i
+    void cpu_token(const Layer& l, const int* top, const std::vector<int>& cpu_i) {
+        namespace dg = strata::ds4::gguf;
+        constexpr int kRows = 64;
+        const dg::IqCpu& f = cfmt[(size_t) (&l - L.data())];
+        const int dim = g.dim, ff = g.ff, N = (int) cpu_i.size();
+        std::vector<uint8_t> xq(f.act_bytes), hq((size_t) N * f.h_bytes);
+        std::vector<float> u((size_t) N * ff);
+        dg::iq_cpu_quant(f.gu_act, cpu_x, dim, xq.data());
+        const int GB = (ff + kRows - 1) / kRows, DB = (dim + kRows - 1) / kRows;
+        lane->parallel_for(N * GB, [&](int j) {
+            const int n = j / GB, b = j % GB;
+            const void* ap[1] = {xq.data()};
+            float* op[1] = {u.data() + (size_t) n * ff};
+            dg::iq_cpu_rows(l.lay.gg_type[1], l.host_blob[(size_t) top[cpu_i[(size_t) n]]], f.gu_row, dim, ap, 1, op,
+                            b * kRows, std::min(ff, (b + 1) * kRows));
+        });
+        lane->parallel_for(N, [&](int n) {
+            float* h = u.data() + (size_t) n * ff;
+            for (int i = 0; i < ff; ++i) {
+                const float r = h[i] > 0.0f ? h[i] : 0.0f;
+                h[i] = r * r;
+            }
+            dg::iq_cpu_quant(f.d_act, h, ff, hq.data() + (size_t) n * f.h_bytes);
+        });
+        lane->parallel_for(N * DB, [&](int j) {
+            const int n = j / DB, b = j % DB;
+            const int i = cpu_i[(size_t) n];
+            const void* hp[1] = {hq.data() + (size_t) n * f.h_bytes};
+            float* op[1] = {cpu_y + (size_t) i * dim};
+            dg::iq_cpu_rows(l.lay.gg_type[2], l.host_blob[(size_t) top[i]] + l.lay.trellis[2], f.d_row, ff, hp, 1, op,
+                            b * kRows, std::min(dim, (b + 1) * kRows));
+        });
+    }
+
     bool layer(int li, int T, std::string& err) {
         Layer& l = L[(size_t) li];
         Dev& d = D[(size_t) l.dev];
@@ -1340,6 +1500,8 @@ struct Model::Impl {
             if (!matmul(l.up, d.xn, d.xn16, T, d.g, d, err)) return false;
             ek::relu2(d.g, (size_t) T * g.ff_dense, d.g, d.h16, d.s);
             if (!matmul(l.down, d.g, d.h16, T, d.ao, d, err)) return false;
+        } else if (T == 1 && o.fast_decode) {
+            if (!moe_token(l, d, li, err)) return false;
         } else {
             const float one = 1.0f, zero = 0.0f;
             CB(cublasSgemm(d.blas, CUBLAS_OP_T, CUBLAS_OP_N, g.n_exp, T, g.dim, &one, l.gate, g.dim, d.xn, g.dim, &zero,
@@ -1409,6 +1571,31 @@ struct Model::Impl {
     }
 
     bool chunk(const int* ids, int T, int pos0, int want, float* logits, std::string& err) {
+        const double tc0 = now();
+        const bool ok = chunk_(ids, T, pos0, want, logits, err);
+        if (ok && T == 1) {   // (the decode's timing: every 32 tokens on stderr)
+            st.t_token += now() - tc0;
+            if (++tok1 % 32 == 0) {
+                const double n = 32.0;
+                std::fprintf(stderr,
+                             "ergo decode: %lld tokens, last 32: %.1f ms/token, routing wait %.1f, CPU lane %.1f ms/token, "
+                             "%.1f CPU experts/token (fast %s)\n",
+                             tok1, 1e3 * (st.t_token - p_tok) / n, 1e3 * (st.t_sync - p_sync) / n,
+                             1e3 * (st.t_lane - p_lane) / n, (double) (st.cpu_experts - p_cpu) / n,
+                             o.fast_decode ? "on" : "off");
+                p_tok = st.t_token;
+                p_sync = st.t_sync;
+                p_lane = st.t_lane;
+                p_cpu = st.cpu_experts;
+            }
+        }
+        return ok;
+    }
+    long long tok1 = 0;
+    double p_tok = 0, p_sync = 0, p_lane = 0;
+    long p_cpu = 0;
+
+    bool chunk_(const int* ids, int T, int pos0, int want, float* logits, std::string& err) {
         ++fwd;
         stats_tick(false);
         if (pos0 + T > o.max_ctx) {

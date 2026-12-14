@@ -48,6 +48,9 @@ bool mv(const x3::MvJob* jobs, int n, cudaStream_t s);
 void gemm_rows(const x3::Mat& m, const uint16_t* x16, int ldx, int rows, float* y, int ldy, float beta, cudaStream_t s);
 void moe_gate_up(const x3::MoeArgs& a, const float* x, float* h, cudaStream_t s);
 void moe_down(const x3::MoeArgs& a, const float* h, const float* sh_out, float* out, cudaStream_t s);
+/// (maya-ergo) one token's routed experts without the combine: part [k][n_embd] row i = expert plan_ptr[i]'s output
+/// (moe_gate_up then moe_down's rows; a null plan pointer's row is not written)
+void moe_rows(const x3::MoeArgs& a, const float* x, float* part, cudaStream_t s);
 bool win_experts(const x3::WinArgs& a, cudaStream_t s);
 void set_gate_up(const x3::SetArgs& a, const float* x, int ldx, const int* row_idx, uint16_t* h16, int ldh,
                  cudaStream_t s);
