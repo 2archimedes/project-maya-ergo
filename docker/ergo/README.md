@@ -15,7 +15,7 @@ You need Linux with the `amdgpu` driver, Docker, MI50 / MI60 GPUs, ~270 GB of di
 you have (see the sizing below). Nothing else: the ROCm runtime, the engine and the tools are in the image.
 
 ```bash
-IMG=<image>                     # the image's name on Docker Hub
+IMG=2archimedes/maya-ergo:mi50
 M=/data/ergo                    # where the model's files go (265 GB)
 GPU="--device /dev/kfd --device /dev/dri --group-add video --ulimit memlock=-1 --security-opt seccomp=unconfined"
 
@@ -25,7 +25,7 @@ mkdir -p $M && docker run --rm -v $M:/models $IMG download
 # 2. check the setup: GPUs, RAM, memlock, files, where the weights will go, the speed to expect, what to fix
 docker run --rm $GPU -v $M:/models:ro $IMG doctor
 
-# 3. the test: loads the model (~10 min), runs 8 prompts, writes a report
+# 3. the test: loads the model (~10 min), runs 9 prompts (one a long prompt for PP), writes a report
 docker run --rm $GPU -v $M:/models:ro -v $PWD:/data $IMG bench
 ```
 
@@ -116,16 +116,61 @@ Experts in the IQ2_XXS / IQ1_M quant: 16 MB each. Masked: ~169 GB of experts. Fu
 - **Fewer GPUs than layers' worth of VRAM**: with 2 GPUs and 128 GB RAM, the masked model runs, part from disk, at
   roughly 1 s+ a token. An NVMe drive helps.
 
-### Measured (4× MI50, 2× E5-2680 v4, 94 GB RAM, SATA SSD)
+## Speed: our reference, and comparing settings on your hardware
 
-| Setup | Decode speed |
+### Reference run (the defaults = our fastest setup)
+
+4× MI50 32 GB (PCIe 3.0 x8-x16 to the CPU) · 2× Xeon E5-2680 v4 (28 cores) · 94 GB DDR4-2133 · model on a SATA SSD (Samsung 860 EVO).
+Image defaults: the **stripped model** (the expert mask: 10552 of 16128 experts), CPU MoE with pinned threads, the
+tuned GEMV kernels, fast decode, prompt lookup 3, context 8192.
+
+```bash
+docker run --rm $GPU -v $M:/models:ro -v $PWD:/data -e ERGO_NOTE="<your CPU, RAM type, disk>" $IMG bench
+```
+
+| | Speed |
 |---|---|
-| Masked, CPU MoE, GEMV, fast decode (the defaults) | 0.118-0.125 s/token (**~8 tokens/s**) |
-| The same, code-edit prompts with prompt lookup | 0.087-0.109 s/token (9-11.5 tokens/s) |
-| Masked, experts copied to the GPU (`ERGO_CPU=0`) | ~0.21 s/token |
-| Full model (`ERGO_MASK=off`, older build, part from disk) | 1.3-1.5 s/token |
+| **PP** (prompt processing, a 1925-token prompt) | **14.8 tokens/s** |
+| **TG** (generation, median of the short prompts) | **8.3 tokens/s** (0.12 s/token) |
+| TG on a code edit, with prompt lookup | 9.4 tokens/s (up to 11.5 on longer edits) |
+| Load (SATA SSD, 65 GB pinned pool) | 535 s |
+| Placement | 6217 experts in VRAM (93 GB), 4335 in the pinned RAM pool (65 GB), none from disk |
 
-The first request after the load is slow (warm-up). Later turns of a chat reuse the cached prompt prefix.
+```
+RESULT | maya-ergo-e29cd6ed | 4x gfx906 | 28 cores, 94 GB RAM | mask=default CPU=1 CPU_PIN=1 GV=1 --max-context 8192 --suffix-draft 3 | load 535 s | PP 14.8 tok/s | TG 8.3 tok/s | TG edit 9.4 tok/s | reference: 2x Xeon E5-2680 v4, 6x DDR4-2133, SATA SSD
+```
+
+Older measurements on the same box (an earlier build, before fast decode and GEMV): CPU MoE took the stripped model
+from 0.30 to 0.21 s/token against copying experts to the GPU (`ERGO_CPU=0`); the full model (`ERGO_MASK=off`, part
+read from disk): 1.3-1.5 s/token.
+
+What limits what: **TG** = the CPU (MoE on the pool's experts: cores, memory bandwidth) plus the GPUs' VRAM bandwidth;
+**PP** = PCIe (a prompt's pool experts are copied to the GPUs) - so the PCIe generation and lanes per GPU matter most.
+
+### Compare settings: one bench a setting
+
+Every `bench` prints a `RESULT` line. Run it with the defaults first, then once for each setting you want to try (add
+the `-e` to the command above; each run reloads the model, ~10 min on SATA):
+
+| Try | `-e` | What it tests / where it may win |
+|---|---|---|
+| Defaults | (none) | your baseline |
+| GPU instead of CPU MoE | `ERGO_CPU=0` | weak or few-core CPUs, slow RAM, fast PCIe 4.0 |
+| Fewer CPU MoE threads | `ERGO_CPU_THREADS=16` | many cores on one memory controller (bandwidth-bound) or SMT-heavy CPUs |
+| Unpinned threads | `ERGO_CPU_PIN=0` | other load on the box, unusual NUMA layouts |
+| Generic GEMV | `ERGO_GV=0` | a check of the tuned kernel on your GPUs (should be slower) |
+| No prompt lookup | `ERGO_LOOKUP=0` | TG without speculation (it should help edits, cost nothing elsewhere) |
+| The full model | `ERGO_MASK=off` | quality and speed with every expert (needs ~90 GB more RAM, see sizing) |
+| Smaller pool | `ERGO_POOL_GB=40` | how speed falls when experts are read from disk (low-RAM boxes) |
+| Longer context | `ERGO_CTX=32768` | the cost of ~8 GB of VRAM moved from experts to the KV cache |
+
+**Report** each run's `RESULT` line (and the report file of the defaults run) in one issue titled e.g.
+`bench: 8x MI50, EPYC 7K62, 256 GB` at https://github.com/2archimedes/project-maya-ergo/issues - with `ERGO_NOTE`
+saying your CPU, RAM type/speed, disk and PCIe (e.g. "EPYC 7K62, 8x DDR4-3200, NVMe, PCIe 4.0 x16"). We collect them to
+see which hardware gains from which setting.
+
+The first request after the load is slow (warm-up; `bench` sends one first). Later turns of a chat reuse the cached
+prompt prefix.
 
 ## The expert mask
 
@@ -133,7 +178,7 @@ A mask file has a line per layer: `<layer> e,e,e,...`, the routable experts of t
 keeps all 256. Masked experts are never routed to, and they are not loaded at all. Changes apply on restart.
 
 ```bash
-IMG=<image>; V="-v /data/ergo:/models:ro -v ergo-data:/data"
+IMG=2archimedes/maya-ergo:mi50; V="-v /data/ergo:/models:ro -v ergo-data:/data"
 docker run --rm $V $IMG mask show /opt/maya-ergo/masks/expert-mask-ergo.txt     # per-layer counts
 docker run --rm $V $IMG cp /opt/maya-ergo/masks/expert-mask-ergo.txt /data/my-mask.txt
 docker run --rm $V $IMG mask add    /data/my-mask.txt 5-9 12,40-45   # make experts usable in layers 5-9
@@ -159,8 +204,8 @@ The image's pack fits the `Ergo-IQ2_XXS-onecard` files only (it holds their tens
 build a pack once (a few seconds, no weights copied), then point the server at it:
 
 ```bash
-docker run --rm -v /data/ergo-q3:/models:ro -v ergo-data:/data <image> pack --model /models --out /data/packs/q3
-docker run -d ... -v /data/ergo-q3:/models:ro -v ergo-data:/data -e ERGO_PACK=/data/packs/q3 <image>
+docker run --rm -v /data/ergo-q3:/models:ro -v ergo-data:/data $IMG pack --model /models --out /data/packs/q3
+docker run -d ... -v /data/ergo-q3:/models:ro -v ergo-data:/data -e ERGO_PACK=/data/packs/q3 $IMG
 ```
 
 The image's mask and placement order apply to any Ergo quant (expert numbers are the same). Supported types:

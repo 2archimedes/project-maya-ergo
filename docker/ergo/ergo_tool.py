@@ -362,6 +362,46 @@ PROMPTS = [
 ]
 
 
+def long_prompt() -> list[dict]:
+    """~1500 tokens of code (the image's own server, the same text in every report of an image) for the PP speed."""
+    src = (ROOT / "server/ergo_server.py").read_text(encoding="utf-8")
+    start = src.index("class Tokenizer")
+    return [{"role": "user", "content": "Summarize in three short bullet points what this code does:\n```python\n" +
+             src[start:start + 6000] + "\n```"}]
+
+
+def summary(r: dict) -> dict:
+    """PP: the long prompt's prompt tokens / prefill time; TG: the median decode speed of the short prompts."""
+    res = {x["name"]: x for x in r["results"]}
+    out = {}
+    lp = res.get("long-prompt (PP)")
+    if lp and lp["prefill_s"]:
+        out["pp"] = lp["prompt_tokens"] / lp["prefill_s"]
+        out["pp_tokens"] = lp["prompt_tokens"]
+    tg = [x["tok_s"] for x in r["results"] if x["tok_s"] and x["name"] not in ("long-prompt (PP)", "thinking")
+          and "lookup" not in x["name"]]
+    if tg:
+        out["tg"] = statistics.median(tg)
+    if "edit-rename (lookup)" in res and res["edit-rename (lookup)"]["tok_s"]:
+        out["tg_edit"] = res["edit-rename (lookup)"]["tok_s"]
+    return out
+
+
+def result_line(r: dict) -> str:
+    m, s, st = r["machine"], summary(r), r["settings"]
+    gpu = ", ".join(f"{n}x {k}" for k, n in collections.Counter(g["gfx"] for g in m["gpus"]).items()) or "no GPU"
+    only = st.get("MAYA_ERGO_ONLY", "")
+    mask = "off" if only == "off" else "default" if not only or "masks/expert-mask-ergo" in only else "custom"
+    sets = f"mask={mask} " + " ".join(f"{k.replace('MAYA_ERGO_', '')}={st[k]}" for k in
+                    ("MAYA_ERGO_CPU", "MAYA_ERGO_CPU_PIN", "MAYA_ERGO_GV", "MAYA_ERGO_POOL_GB")
+                    if k in st)
+    f = lambda k: f"{s[k]:.1f}" if k in s else "-"                      # noqa: E731
+    return (f"RESULT | {m['image']} | {gpu} | {m['cores']} cores, {m['ram'] / GB:.0f} GB RAM | "
+            f"{sets or 'defaults'} {' '.join(r['engine_args'])} | load {r.get('load_s', 0):.0f} s | "
+            f"PP {f('pp')} tok/s | TG {f('tg')} tok/s | TG edit {f('tg_edit')} tok/s"
+            + (f" | {r['note']}" if r.get("note") else ""))
+
+
 def bench(a) -> int:
     m = machine()
     port = 18765
@@ -372,8 +412,11 @@ def bench(a) -> int:
                             "--engine", str(ROOT / "bin/maya-ergo"), "--"] + a.engine_args, env=env)
     url = f"http://127.0.0.1:{port}"
     report = {"machine": m, "settings": {k: v for k, v in sorted(os.environ.items())
-                                         if k.startswith(("ERGO_", "MAYA_ERGO_")) and k not in ("ERGO_API_KEY", "ERGO_PORT", "ERGO_HOST", "ERGO_IMAGE_VERSION")},
-              "engine_args": a.engine_args, "results": [], "errors": []}
+                                         if k.startswith(("ERGO_", "MAYA_ERGO_"))
+                                         and k not in ("ERGO_API_KEY", "ERGO_PORT", "ERGO_HOST", "ERGO_IMAGE_VERSION",
+                                                       "ERGO_NOTE")},
+              "engine_args": a.engine_args, "results": [], "errors": [],
+              "note": os.environ.get("ERGO_NOTE", "")}
     try:
         while True:
             if srv.poll() is not None:
@@ -389,7 +432,14 @@ def bench(a) -> int:
             say(f"loaded in {report['load_s']:.0f} s; running {len(PROMPTS)} prompts")
             info = json.load(urllib.request.urlopen(url + "/ergo/info", timeout=30))
             report["engine_info"] = info.get("engine_info", [])
-            for name, max_tokens, extra, msgs in PROMPTS:
+            say("warm-up request")
+            try:
+                urllib.request.urlopen(urllib.request.Request(url + "/v1/chat/completions", json.dumps(
+                    {"model": "ergo", "max_tokens": 8, "messages": [{"role": "user", "content": "Hi"}]}).encode(),
+                    {"Content-Type": "application/json"}), timeout=1800).read()
+            except Exception as e:                        # noqa: BLE001
+                report["errors"].append(f"warm-up: {e}")
+            for name, max_tokens, extra, msgs in PROMPTS + [("long-prompt (PP)", 48, {}, long_prompt())]:
                 body = dict({"model": "ergo", "temperature": 0, "max_tokens": max_tokens, "messages": msgs}, **extra)
                 t = time.time()
                 try:
@@ -433,6 +483,7 @@ def bench(a) -> int:
             say(f"report written to {p} (and .json)")
             break
     print(md)
+    say(result_line(report))
     return 1 if report["errors"] else 0
 
 
@@ -447,7 +498,13 @@ def render(r: dict) -> str:
          f"{m['amdgpu_no_system_mem_limit']}); kernel {m['kernel']}",
          f"- **Settings**: " + ", ".join(f"{k}={v}" for k, v in r["settings"].items()) +
          f"; engine flags: {' '.join(r['engine_args'])}",
-         f"- **Load**: {r.get('load_s', 0):.0f} s", ""]
+         f"- **Load**: {r.get('load_s', 0):.0f} s"] + ([f"- **Note**: {r['note']}"] if r.get("note") else []) + [""]
+    sm = summary(r)
+    if sm:
+        L += [(f"**PP {sm['pp']:.1f} tokens/s** ({sm['pp_tokens']}-token prompt) · " if "pp" in sm else "") +
+              (f"**TG {sm['tg']:.2f} tokens/s** (median, short prompts)" if "tg" in sm else "") +
+              (f" · TG edit with prompt lookup {sm['tg_edit']:.2f} tokens/s" if "tg_edit" in sm else ""), "",
+              "```", result_line(r), "```", ""]
     pl = [l for l in r.get("engine_info", []) if any(k in l for k in ("expert mask", "pinned pool", "CPU lane",
                                                                        "CUDA", "experts:", "loaded"))]
     if pl:
@@ -458,10 +515,7 @@ def render(r: dict) -> str:
         for x in r["results"]:
             L.append(f"| {x['name']} | {x['prompt_tokens']} | {x['tokens']} | {x['prefill_s']:.1f} | {x['tok_s']} | "
                      f"{x['kept']}/{x['drafted']} | {x['finish']} |")
-        speeds = [x["tok_s"] for x in r["results"] if x["tok_s"]]
-        if speeds:
-            L += ["", f"**Median decode: {statistics.median(speeds):.2f} tokens/s**", ""]
-        L += ["<details><summary>Answers</summary>", ""]
+        L += ["", "<details><summary>Answers</summary>", ""]
         for x in r["results"]:
             L += [f"#### {x['name']}", ""]
             if x["reasoning"]:
