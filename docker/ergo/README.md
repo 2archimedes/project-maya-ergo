@@ -9,30 +9,42 @@ server, the pack for [HumanjavaEnterprises/Ergo-upstream-GGUF](https://huggingfa
 prompts route to. That makes the weights ~200 GB instead of ~290 GB, so on 4× MI50 + 96 GB RAM everything sits in
 VRAM or pinned RAM. Turn it off with `-e ERGO_MASK=off` for the full model when you have the memory.
 
-## Host requirements
+## Help us test: 3 commands
 
-- Linux with the `amdgpu` kernel driver and `/dev/kfd` (any ROCm-capable kernel; the ROCm user-space is in the image).
-- One or more MI50 / MI60 (32 GB). x86-64 CPU with AVX2.
-- RAM for the pinned expert pool (see the sizing below). No swap use: the pool is pinned.
-- The GGUF files on a local disk (`hf download` below). An SSD helps a cold start (~10 min to load on SATA).
-
-## Quick start (4× MI50, the default settings)
+You need Linux with the `amdgpu` driver, Docker, MI50 / MI60 GPUs, ~270 GB of disk for the model, and as much RAM as
+you have (see the sizing below). Nothing else: the ROCm runtime, the engine and the tools are in the image.
 
 ```bash
-# the weights (265 GB, 7 files)
-hf download HumanjavaEnterprises/Ergo-upstream-GGUF --include "Ergo-IQ2_XXS-onecard-*" --local-dir /data/ergo
+IMG=<image>                     # the image's name on Docker Hub
+M=/data/ergo                    # where the model's files go (265 GB)
+GPU="--device /dev/kfd --device /dev/dri --group-add video --ulimit memlock=-1 --security-opt seccomp=unconfined"
 
-docker run -d --name ergo \
-  --device /dev/kfd --device /dev/dri --group-add video \
-  --ulimit memlock=-1 --security-opt seccomp=unconfined \
-  -v /data/ergo:/models:ro -p 8080:8080 \
-  <image>
+# 1. the model's files (resumable: run it again if it stops; SHA-256 checked at the end)
+mkdir -p $M && docker run --rm -v $M:/models $IMG download
 
-docker logs -f ergo        # "engine ready" after the load, then the API is up
+# 2. check the setup: GPUs, RAM, memlock, files, where the weights will go, the speed to expect, what to fix
+docker run --rm $GPU -v $M:/models:ro $IMG doctor
+
+# 3. the test: loads the model (~10 min), runs 8 prompts, writes a report
+docker run --rm $GPU -v $M:/models:ro -v $PWD:/data $IMG bench
 ```
 
-Some distributions also need the render group: `--group-add $(getent group render | cut -d: -f3)`.
-`docker run --rm ... <image> info` prints what the container sees (GPUs, RAM, memlock) and the settings.
+**Send us** the `ergo-report-<date>.md` file that step 3 writes in the current directory: <WHERE TO SEND>. It holds
+the hardware, the settings, where the weights were placed, the speed of each prompt, the answers, and the engine's
+last log lines if anything failed. If a step fails, send its output instead (`... 2>&1 | tee ergo-log.txt`).
+
+Some distributions also need the render group: add `--group-add $(getent group render | cut -d: -f3)` to `GPU`.
+To try other settings, add them to the `bench` command, e.g. `-e ERGO_CPU=0` or `-e ERGO_MASK=off` (table below).
+
+## Running the API
+
+```bash
+docker run -d --name ergo $GPU -v $M:/models:ro -p 8080:8080 $IMG
+docker logs -f ergo        # "engine ready" after the load (~10 min), then the API is up
+```
+
+If you already have the GGUF files (e.g. from `hf download HumanjavaEnterprises/Ergo-upstream-GGUF --include
+"Ergo-IQ2_XXS-onecard-*"`), mount their directory as `/models`; `download` only checks them.
 
 Ask it:
 

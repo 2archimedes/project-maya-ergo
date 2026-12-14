@@ -19,10 +19,12 @@ from __future__ import annotations
 
 import argparse
 import codecs
+import collections
 import heapq
 import json
 import os
 import re
+import signal
 import subprocess
 import sys
 import threading
@@ -153,13 +155,25 @@ def make_template(path: Path):
 class Engine:
     def __init__(self, cmd: list[str]):
         log("engine:", " ".join(cmd))
-        self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, bufsize=1)
+        t0 = time.time()
+        self.p = subprocess.Popen(cmd, stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True,
+                                  bufsize=1, errors="replace")
         self.lock = threading.Lock()
         self.ctx = 8192
         self.info: list[str] = []
+        self.log_tail = collections.deque(maxlen=300)   # (the engine's stderr: passed on, the last lines kept)
+
+        def tee():
+            for line in self.p.stderr:
+                self.log_tail.append(line.rstrip("\n"))
+                sys.stderr.write(line)
+                sys.stderr.flush()
+
+        threading.Thread(target=tee, daemon=True).start()
         while True:
             line = self.p.stdout.readline()
             if not line:
+                time.sleep(1)
                 raise SystemExit("[ergo] the engine stopped while loading (see the lines above)")
             line = line.rstrip("\n")
             if line.startswith("READY"):
@@ -169,7 +183,8 @@ class Engine:
                 break
             self.info.append(line)
             log(line)
-        log("engine ready, context", self.ctx)
+        self.load_s = time.time() - t0
+        log(f"engine ready in {self.load_s:.0f} s, context {self.ctx}")
 
     def generate(self, ids: list[int], max_new: int, keys: dict):
         """Yields ("T", id) per token, then ("DONE", fields); ("ERR", text) before a failed request's DONE."""
@@ -361,6 +376,10 @@ def make_handler(S: Server):
                 return self._json(200, {"status": "ok", "model": S.model, "context": S.engine.ctx})
             if not self._auth():
                 return
+            if self.path.rstrip("/") == "/ergo/info":
+                return self._json(200, {"engine_info": S.engine.info, "load_s": S.engine.load_s,
+                                        "context": S.engine.ctx, "log_tail": list(S.engine.log_tail),
+                                        "image": os.environ.get("ERGO_IMAGE_VERSION", "?")})
             if self.path.rstrip("/") == "/v1/models":
                 return self._json(200, {"object": "list", "data": [{"id": S.model, "object": "model",
                                                                     "owned_by": "maya-ergo",
@@ -489,8 +508,14 @@ def main():
     S = Server(a, [a.engine, "--pack", a.pack, "--serve"] + extra)
     httpd = ThreadingHTTPServer((a.host, a.port), make_handler(S))
     log(f"OpenAI-compatible API on http://{a.host}:{a.port}/v1 (model '{a.model_name}')")
+    def on_term(*_):                                     # (docker stop: quit the engine cleanly)
+        raise KeyboardInterrupt
+
+    signal.signal(signal.SIGTERM, on_term)
     try:
         httpd.serve_forever()
+    except KeyboardInterrupt:
+        pass
     finally:
         try:
             S.engine.p.stdin.write("QUIT\n")

@@ -17,7 +17,7 @@ if [ -e "$STAGE" ]; then
 fi
 mkdir -p "$STAGE" && touch "$STAGE/.ergo-image-stage" && mkdir -p $O/bin $O/server $O/tools/ergo $O/tools/ds4 $O/masks $O/packs/ergo-hj-iq2xxs
 cp "$REPO/build-gfx906/maya-ergo" $O/bin/
-cp "$REPO/docker/ergo/ergo_server.py" $O/server/
+cp "$REPO/docker/ergo/ergo_server.py" "$REPO/docker/ergo/ergo_tool.py" $O/server/
 cp "$REPO/docker/ergo/entrypoint.sh" "$REPO/docker/ergo/README.md" $O/
 cp "$REPO/tools/ergo/pack_gguf.py" "$REPO/tools/ergo/expert_mask.py" $O/tools/ergo/
 cp "$REPO/tools/ds4/pack_gguf.py" $O/tools/ds4/
@@ -35,5 +35,6 @@ cp "$(dirname "$HJPACK")/LICENSE.md" $P/tokenizer/LICENSE.md
 cp "$REPO/docker/ergo/Dockerfile" "$STAGE/"
 printf '.ergo-image-stage\n' > "$STAGE/.dockerignore"
 du -sh "$STAGE"
-docker build --build-arg BASE="${BASE:-maya-mi50:1.1.67}" -t "$TAG" "$STAGE"
+VERSION=$(git -C "$REPO" rev-parse --short HEAD)$(git -C "$REPO" diff --quiet HEAD -- docker src tools || echo -dirty)
+docker build --build-arg BASE="${BASE:-maya-mi50:1.1.67}" --build-arg VERSION="$VERSION" -t "$TAG" "$STAGE"
 echo "built $TAG"
