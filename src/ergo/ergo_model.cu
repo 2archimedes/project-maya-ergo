@@ -258,6 +258,8 @@ struct Model::Impl {
     };
     std::vector<XStat> xs;   // [layer * n_exp + expert]
     std::vector<std::vector<int>> prio;   // [layer]: experts in placement order (pack priority.txt; else by id)
+    std::vector<std::vector<char>> kept;  // [layer][expert]: routable (MAYA_ERGO_ONLY; default all)
+    std::vector<int> n_kept;              // [layer]: how many (the first n_kept of prio, with a mask)
     XStat& xstat(int li, int e) { return xs[(size_t) li * g.n_exp + e]; }
     static float ffn_scale() {
         static const float v = [] {
@@ -738,6 +740,35 @@ struct Model::Impl {
                     if (!seen[(size_t) e]) prio[(size_t) li].push_back(e);
             }
             if (np > 0) info.push_back("placement: priority.txt (" + std::to_string(np) + " layers)");
+            // MAYA_ERGO_ONLY ("<layer> e,e,..."; layers not listed keep all): the masked experts are never routed to
+            // (mask_router), so they are neither kept in VRAM nor pooled - the kept ones go first in each layer's order
+            kept.assign((size_t) g.n_layers, std::vector<char>((size_t) g.n_exp, 1));
+            n_kept.assign((size_t) g.n_layers, g.n_exp);
+            if (const char* op = ::mm3::env("ERGO_ONLY")) {
+                std::ifstream of(op);
+                int nl = 0;
+                size_t nk = 0;
+                for (std::string line; std::getline(of, line);) {
+                    std::istringstream is(line);
+                    int li;
+                    std::string lst;
+                    if (!(is >> li >> lst) || li < 0 || li >= g.n_layers) continue;
+                    std::vector<char>& k = kept[(size_t) li];
+                    std::fill(k.begin(), k.end(), 0);
+                    std::istringstream ls(lst);
+                    for (std::string x; std::getline(ls, x, ',');) {
+                        const int e = std::atoi(x.c_str());
+                        if (e >= 0 && e < g.n_exp) k[(size_t) e] = 1;
+                    }
+                    std::vector<int>& pr = prio[(size_t) li];
+                    std::stable_partition(pr.begin(), pr.end(), [&](int e) { return k[(size_t) e] != 0; });
+                    n_kept[(size_t) li] = (int) std::count(k.begin(), k.end(), 1);
+                    nk += (size_t) n_kept[(size_t) li];
+                    ++nl;
+                }
+                info.push_back("expert mask: " + std::to_string(nk) + " experts routable in " + std::to_string(nl) +
+                               " layers (MAYA_ERGO_ONLY), the others neither in VRAM nor pooled");
+            }
         }
         xs.assign((size_t) g.n_layers * g.n_exp, XStat{});
         // the routed experts kept in VRAM while each GPU keeps reserve_gb free: round robin over its layers
@@ -757,7 +788,7 @@ struct Model::Impl {
                 grew = false;
                 for (size_t i = 0; i < ml.size(); ++i) {
                     const Layer& l = L[(size_t) ml[i]];
-                    if (nres[i] < cap && budget >= l.blob) {
+                    if (nres[i] < std::min(cap, n_kept[(size_t) ml[i]]) && budget >= l.blob) {
                         budget -= l.blob;
                         ++nres[i];
                         grew = true;
@@ -823,7 +854,7 @@ struct Model::Impl {
             for (size_t li = 0; li < L.size(); ++li) {
                 if (!L[li].moe) continue;
                 for (int e : prio[li])   // (priority order: the pool takes the earlier ones first)
-                    if (L[li].res_slot[(size_t) e] < 0) {
+                    if (L[li].res_slot[(size_t) e] < 0 && kept[li][(size_t) e]) {
                         miss[li].push_back(e);
                         total += L[li].blob;
                     }
@@ -835,8 +866,10 @@ struct Model::Impl {
             const double tram = (double) os::ram_total();
             // headroom: a fifth of the RAM, 8-24 GB (a tenth, as maya-mm3, left the kernel too little beside a 78 GB
             // pool on 94 GB: the pool's page faults stalled on reclaim).  MAYA_ERGO_POOL_GB: the pool's size cap
-            const double head = tram > 0 ? std::min(24.0, std::max(8.0, tram / 5.0 / (1u << 30))) * (1u << 30)
-                                         : 16.0 * (1u << 30);
+            double head = tram > 0 ? std::min(24.0, std::max(8.0, tram / 5.0 / (1u << 30))) * (1u << 30)
+                                   : 16.0 * (1u << 30);
+            if (const char* hg = ::mm3::env("ERGO_HEAD_GB"))   // MAYA_ERGO_HEAD_GB: the headroom instead (at least 2 GB)
+                head = std::max(2.0, std::atof(hg)) * (1u << 30);
             const double avail = (double) os::ram_avail();   // (the page cache counts: the mapped files can be read again)
             double budget = avail > 0 ? avail - head : (double) total;
             if (const char* pg = ::mm3::env("ERGO_POOL_GB"))
@@ -851,7 +884,8 @@ struct Model::Impl {
             while (want > 0 && cudaHostAlloc((void**) &pool, want, cudaHostAllocPortable) != cudaSuccess) {
                 pool = nullptr;
                 cudaGetLastError();
-                const size_t next = want / 4 * 3;
+                const size_t step = std::max(want / 16, (size_t) 2 << 30);   // (2 GB or a sixteenth less a try)
+                const size_t next = want > step ? want - step : 0;
                 if (next < total / 8) {
                     want = 0;
                     break;
@@ -890,7 +924,9 @@ struct Model::Impl {
                 info.push_back("pinned pool: " + std::to_string(nw) + " of the " + std::to_string(cand.size()) +
                                " experts outside VRAM (" + std::to_string(want >> 30) + " of " +
                                std::to_string(total >> 30) + " GB, " + std::to_string((int) (now() - tp)) +
-                               " s)" + (nw < cand.size() ? ", the rest from the model's files" : ""));
+                               " s; RAM available " + std::to_string((long long) (avail / (1u << 30))) + " GB, headroom " +
+                               std::to_string((long long) (head / (1u << 30))) + " GB)" +
+                               (nw < cand.size() ? ", the rest from the model's files" : ""));
             }
         }
         // (the files stay open: stage() reads the experts outside VRAM and the pool with pread)
