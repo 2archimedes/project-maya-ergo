@@ -29,7 +29,8 @@ docker run --rm $GPU -v $M:/models:ro $IMG doctor
 docker run --rm $GPU -v $M:/models:ro -v $PWD:/data $IMG bench
 ```
 
-**Send us** the `ergo-report-<date>.md` file that step 3 writes in the current directory: <WHERE TO SEND>. It holds
+**Send us** the `ergo-report-<date>.md` file that step 3 writes in the current directory: open an issue at
+https://github.com/2archimedes/project-maya-ergo/issues and paste the file (or attach it). It holds
 the hardware, the settings, where the weights were placed, the speed of each prompt, the answers, and the engine's
 last log lines if anything failed. If a step fails, send its output instead (`... 2>&1 | tee ergo-log.txt`).
 
