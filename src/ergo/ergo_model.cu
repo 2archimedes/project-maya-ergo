@@ -47,6 +47,7 @@
 #include "../mm3/mm3_cpu.hpp"
 #include "../mm3/mm3_env.hpp"
 #include "../mm3/mm3_exl3.hpp"
+#include "ergo_gv.cuh"
 #include "../mm3/mm3_gguf.cuh"
 #include "../mm3/mm3_gguf_host.hpp"
 #include "../mm3/mm3_kernels.cuh"
@@ -174,6 +175,7 @@ namespace {
 constexpr size_t kAlign = 256;
 constexpr int kHeadRows = 32;   // the output head's rows a GEMM
 constexpr int kMvRows = 16;     // a forward of this many tokens or fewer: the dense matrices on the GEMV (mv)
+constexpr int kGvMaxK = 32768;   // MAYA_ERGO_GV: the dense GEMVs' inputs at most (Ergo's dense ff)
 constexpr int kMvMaxK = 16384;  // (mm3_gguf.cu's kMaxQK: a GEMV's inputs at most)
 constexpr int kWinMax = 16;      // the fast decode's windows (the verify of a prompt lookup's drafts): 2..16 tokens
 size_t up(size_t n) { return (n + kAlign - 1) / kAlign * kAlign; }
@@ -275,6 +277,12 @@ struct Dev {
     // device; the experts' activations h [kWinMax * 8][ff]
     uint8_t *win_h = nullptr, *win_d = nullptr;
     float* wh = nullptr;
+    // MAYA_ERGO_GV: the activations of the dense GEMVs as int8 [16][kGvMaxK] with their scales, and which input
+    // (pointer, rows, k) they hold - a matmul with same_x reuses them
+    int8_t* gxq = nullptr;
+    float* gxd = nullptr;
+    const float* gx_src = nullptr;
+    int gx_t = 0, gx_k = 0;
 };
 
 // a GGUF matrix onto the device as stored ([n][k] in a ggml block type)
@@ -373,7 +381,10 @@ struct Model::Impl {
     };
     std::vector<XStat> xs;   // [layer * n_exp + expert]
     std::vector<std::vector<int>> prio;   // [layer]: experts in placement order (pack priority.txt; else by id)
-    std::vector<std::vector<char>> kept;  // [layer][expert]: routable (MAYA_ERGO_ONLY; default all)
+    std::vector<std::vector<char>> kept;  // [layer][expert]: routable (the expert mask; default all)
+    // the expert mask file ("<layer> e,e,..." a line; layers not listed keep all 256): MAYA_ERGO_ONLY=<file>, else the
+    // pack's expert-mask.txt when there is one; MAYA_ERGO_ONLY=off (0, none): no mask, every expert routable
+    std::string only_path;
     std::vector<int> n_kept;              // [layer]: how many (the first n_kept of prio, with a mask)
     XStat& xstat(int li, int e) { return xs[(size_t) li * g.n_exp + e]; }
     static float ffn_scale() {
@@ -395,8 +406,8 @@ struct Model::Impl {
         if (cudaMemcpy(p, h.data(), n * 4, cudaMemcpyHostToDevice) != cudaSuccess) err = "ffn scale: copy failed";
     }
     bool mask_router(int li, float* bias, std::string& err) const {
-        const char* path = ::mm3::env("ERGO_ONLY");
-        if (path == nullptr) return true;
+        if (only_path.empty()) return true;
+        const char* path = only_path.c_str();
         std::ifstream f(path);
         if (!f) {
             err = std::string("MAYA_ERGO_ONLY ") + path + ": not readable";
@@ -485,6 +496,8 @@ struct Model::Impl {
     std::vector<strata::ds4::gguf::IqCpu> cfmt;   // [layer]
     int cpu_thr = -2, cpu_max_t = 0;
     bool win_ok = true;   // (MAYA_ERGO_WIN=0: windows on the prompt path)
+    bool gv_on = false;   // MAYA_ERGO_GV=1: the dense Q8_0 GEMVs (T <= 16) on ergo_gv (src/ergo/ergo_gv.cu)
+    unsigned long long gv_calls = 0;
     long long fast_tok_layers = 0;   // (the fast decode's MoE blocks)
     long long win_layers = 0, win_fallback = 0;   // (the window path's MoE blocks; those that took the prompt path)
     static constexpr size_t kWinEnt = (size_t) kWinMax * 8;
@@ -692,6 +705,11 @@ struct Model::Impl {
         // (v1: the prompt path for every forward, one conversation; the rest of maya-mm3's machinery not here)
         if (const char* gp = ::mm3::env("ERGO_PROF"); gp != nullptr && std::atoi(gp) != 0) gprof = true;
         if (const char* wv = ::mm3::env("ERGO_WIN"); wv != nullptr && std::atoi(wv) == 0) win_ok = false;
+        if (const char* gv = ::mm3::env("ERGO_GV"); gv != nullptr && std::atoi(gv) != 0) {
+            gv_on = true;
+            info.push_back("NOTE: dense GEMVs: the Q8_0 matrices of a forward of at most 16 tokens on ergo_gv (the "
+                           "GGUF rows as they are; MAYA_ERGO_GV=1)");
+        }
         if (o.fast_decode)
             info.push_back("NOTE: fast decode: a one-token forward's routed experts on the decode kernels, one routing wait a "
                            "layer (--no-fast-decode: the prompt path)");
@@ -705,6 +723,16 @@ struct Model::Impl {
         if (!o.ablate.empty()) info.push_back("NOTE: maya-ergo v1: --ablate not supported - off");
         o.ablate.clear();
         if (!pk.load(o.pack, err) || !g.read(pk, err)) return false;
+        {
+            const char* op = ::mm3::env("ERGO_ONLY");
+            const std::string v = op != nullptr ? op : "";
+            if (op == nullptr) {
+                const std::string d = o.pack + "/expert-mask.txt";
+                if (std::ifstream(d)) only_path = d;
+            } else if (!(v.empty() || v == "off" || v == "0" || v == "none")) {
+                only_path = v;
+            }
+        }
         {
             const char* ls = ::mm3::env("MM3_LT_STORE");
             gg::set_lt_store(ls != nullptr ? ls : (o.pack + "/lt-picks.txt").c_str());
@@ -881,6 +909,9 @@ struct Model::Impl {
                 if (!dalloc(d.id, d.plan_d, 16, err) || !dalloc(d.id, d.inv_id, (size_t) kWinMax * g.k_exp, err) ||
                     !dalloc(d.id, d.win_d, kWinBytes, err) || !dalloc(d.id, d.wh, (size_t) kWinMax * g.k_exp * g.ff, err))
                     return false;
+                if (gv_on && (!dalloc(d.id, d.gxq, (size_t) ergo::gv::kMaxCols * kGvMaxK, err) ||
+                              !dalloc(d.id, d.gxd, (size_t) ergo::gv::kMaxCols * kGvMaxK / 32, err)))
+                    return false;
                 std::vector<int> id((size_t) kWinMax * g.k_exp);
                 for (size_t i = 0; i < id.size(); ++i) id[i] = (int) i;
                 CK(cudaMemcpy(d.inv_id, id.data(), id.size() * 4, cudaMemcpyHostToDevice));
@@ -920,7 +951,8 @@ struct Model::Impl {
             // (mask_router), so they are neither kept in VRAM nor pooled - the kept ones go first in each layer's order
             kept.assign((size_t) g.n_layers, std::vector<char>((size_t) g.n_exp, 1));
             n_kept.assign((size_t) g.n_layers, g.n_exp);
-            if (const char* op = ::mm3::env("ERGO_ONLY")) {
+            if (!only_path.empty()) {
+                const char* op = only_path.c_str();
                 std::ifstream of(op);
                 int nl = 0;
                 size_t nk = 0;
@@ -943,7 +975,10 @@ struct Model::Impl {
                     ++nl;
                 }
                 info.push_back("expert mask: " + std::to_string(nk) + " experts routable in " + std::to_string(nl) +
-                               " layers (MAYA_ERGO_ONLY), the others neither in VRAM nor pooled");
+                               " layers (" + only_path +
+                               "; MAYA_ERGO_ONLY=off: no mask), the others neither in VRAM nor pooled");
+            } else {
+                info.push_back("expert mask: none - every expert routable (no pack expert-mask.txt, or MAYA_ERGO_ONLY=off)");
             }
         }
         xs.assign((size_t) g.n_layers * g.n_exp, XStat{});
@@ -1198,7 +1233,24 @@ struct Model::Impl {
     }
 
     // y = x W for T rows: the GEMV (F32 x) for a few rows, else the prompt path's GEMM (FP16 x)
-    bool matmul(const x3::Mat& m, const float* xf, const uint16_t* x16, int T, float* y, Dev& d, std::string& err) {
+    bool matmul(const x3::Mat& m, const float* xf, const uint16_t* x16, int T, float* y, Dev& d, std::string& err,
+                bool same_x = false) {
+        // MAYA_ERGO_GV: a Q8_0 matrix (fmt 4, ggml type 8) on ergo_gv; same_x - the caller's xf unchanged since the
+        // matmul before, whose quantized activations are reused when they are this xf's
+        if (gv_on && d.gxq != nullptr && T <= ergo::gv::kMaxCols && m.fmt == 4 && m.gg_type == 8 && m.k % 256 == 0 &&
+            m.k <= kGvMaxK) {
+            const size_t rb = m.ld != 0 ? (size_t) m.ld : (size_t) m.k / 32 * 34;
+            const bool have = same_x && d.gx_src == xf && d.gx_t == T && d.gx_k == m.k;
+            if (!have) ergo::gv::q8_act(xf, (size_t) m.k, T, m.k, d.gxq, d.gxd, d.s);
+            d.gx_src = xf;
+            d.gx_t = T;
+            d.gx_k = m.k;
+            if (ergo::gv::gemv_raw(static_cast<const uint8_t*>(m.raw), rb, m.n, m.k, d.gxq, d.gxd, T, y, (size_t) m.n,
+                                   d.s)) {
+                ++gv_calls;
+                return true;
+            }
+        }
         if (T <= kMvRows && m.k <= kMvMaxK) {
             const int cols = std::max(1, x3::mv_cols(m));
             for (int c0 = 0; c0 < T; c0 += cols) {
@@ -1814,8 +1866,8 @@ struct Model::Impl {
         gmark(li, 0, d.s);
         // attention
         k::rms(d.h, l.an, T, g.dim, g.eps, d.xn, d.xn16, d.s);
-        if (!matmul(l.q, d.xn, d.xn16, T, d.q, d, err) || !matmul(l.k, d.xn, d.xn16, T, d.k, d, err) ||
-            !matmul(l.v, d.xn, d.xn16, T, d.v, d, err))
+        if (!matmul(l.q, d.xn, d.xn16, T, d.q, d, err) || !matmul(l.k, d.xn, d.xn16, T, d.k, d, err, true) ||
+            !matmul(l.v, d.xn, d.xn16, T, d.v, d, err, true))
             return false;
         ek::qk_norm_rope(d.q, d.k, d.v, l.qn, l.kn, d.pos, T, g.n_head, g.n_kv, l.swa, inv_dev[(size_t) l.dev], g.eps,
                          l.kc, l.vc, d.s);

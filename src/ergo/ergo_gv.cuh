@@ -25,4 +25,21 @@ void q8_act(const float* x, size_t ldx, int ncol, int k, int8_t* xq, float* xd, 
 bool gemv(const uint8_t* w, int n, int k, const int8_t* xq, const float* xd, int ncol, float* y, size_t ldy,
           cudaStream_t s);
 
+/// (tuning) the kernel variants: 0 gemv's, 1.. the v2 forms (variant_name); the same arguments as gemv.
+constexpr int kVariants = 20;
+const char* variant_name(int v);
+bool gemv_variant(int v, const uint8_t* w, int n, int k, const int8_t* xq, const float* xd, int ncol, float* y,
+                  size_t ldy, cudaStream_t s);
+
+/// y[c][r] = row r of the GGUF's own Q8_0 matrix w (rows rb bytes apart, 4-byte aligned; k % 256 == 0) . activation c
+/// (q8_act's), ncol <= kMaxCols - false (nothing launched) when the matrix is not covered.  The prompt path reads the
+/// same bytes, so nothing is repacked.
+bool gemv_raw(const uint8_t* w, size_t rb, int n, int k, const int8_t* xq, const float* xd, int ncol, float* y,
+              size_t ldy, cudaStream_t s);
+/// (tuning) on the GGUF's own Q8_0 rows (no repack): the same arguments, w the raw [n][k/32 x 34 bytes]
+constexpr int kRawVariants = 6;
+const char* raw_variant_name(int v);
+bool gemv_raw_variant(int v, const uint8_t* w, int n, int k, const int8_t* xq, const float* xd, int ncol, float* y,
+                      size_t ldy, cudaStream_t s);
+
 }  // namespace ergo::gv

@@ -40,7 +40,8 @@ int main(int argc, char** argv) {
     const Shape shapes[] = {{"q/o/shared 8192x8192", 8192, 8192},
                             {"k/v 1024x8192", 1024, 8192},
                             {"dense up 32768x8192", 32768, 8192},
-                            {"dense down 8192x32768", 8192, 32768}};
+                            {"dense down 8192x32768", 8192, 32768},
+                            {"shared gate+up 16384x8192", 16384, 8192}};
     std::mt19937 rng(11);
     int8_t* gxq;
     float* gxd;
@@ -98,49 +99,75 @@ int main(int argc, char** argv) {
             }
             return true;
         };
-        auto new_mv = [&](int nc) {
-            ergo::gv::q8_act(dx, (size_t) k, nc, k, gxq, gxd, s);
-            return ergo::gv::gemv(dw1, n, k, gxq, gxd, nc, dy1, (size_t) n, s);
-        };
         // the F64 reference of the first rows
         const int RR = 64;
-        for (int nc : {1, 4, 8, 16}) {
-            if (k > 16384 && nc > 1) {}
-            double t[2] = {0, 0};
-            bool ok[2] = {true, true};
-            for (int which = 0; which < 2; ++which) {
-                for (int w = 0; w < 3; ++w) ok[which] = ok[which] && (which == 0 ? old_mv(nc) : new_mv(nc));
+        for (int nc : {1, 2, 4, 8, 16}) {
+            auto ref_err = [&](const float* dy) {
+                std::vector<float> yh((size_t) nc * n);
+                CK(cudaMemcpy(yh.data(), dy, yh.size() * 4, cudaMemcpyDeviceToHost));
+                double e = 0, norm = 0;
+                for (int c = 0; c < nc; ++c)
+                    for (int r = 0; r < RR; ++r) {
+                        double ref = 0;
+                        for (int b = 0; b < nb; ++b) {
+                            const uint8_t* p = &hw[(size_t) r * rb + (size_t) b * 34];
+                            __half h;
+                            std::memcpy(&h, p, 2);
+                            const double d = (double) __half2float(h);
+                            for (int i = 0; i < 32; ++i)
+                                ref += d * (double) (int8_t) p[2 + i] * (double) hx[(size_t) c * k + (size_t) b * 32 + i];
+                        }
+                        e = std::max(e, std::fabs(yh[(size_t) c * n + r] - ref));
+                        norm = std::max(norm, std::fabs(ref));
+                    }
+                return e / norm;
+            };
+            auto timed = [&](auto&& fn) {
+                bool ok = true;
+                for (int w = 0; w < 3; ++w) ok = ok && fn();
                 CK(cudaEventRecord(e0, s));
-                for (int r = 0; r < reps; ++r) ok[which] = ok[which] && (which == 0 ? old_mv(nc) : new_mv(nc));
+                for (int r = 0; r < reps; ++r) ok = ok && fn();
                 CK(cudaEventRecord(e1, s));
                 CK(cudaEventSynchronize(e1));
                 float ms = 0;
                 CK(cudaEventElapsedTime(&ms, e0, e1));
-                t[which] = ms / reps;
+                return ok ? (double) ms / reps : -1.0;
+            };
+            const double t0 = timed([&] { return old_mv(nc); });
+            if (t0 > 0)
+                std::printf("%-24s cols %2d  %-12s %7.3f ms %5.0f GB/s  err %.2e\n", sh.name, nc, "maya mv", t0,
+                            bytes / 1e6 / t0, ref_err(dy0));
+            else
+                std::printf("%-24s cols %2d  %-12s not covered\n", sh.name, nc, "maya mv");
+            for (int v = 0; v < ergo::gv::kVariants; ++v) {
+                ergo::gv::q8_act(dx, (size_t) k, nc, k, gxq, gxd, s);
+                const double t = timed([&] {
+                    return ergo::gv::gemv_variant(v, dw1, n, k, gxq, gxd, nc, dy1, (size_t) n, s);
+                });
+                CK(cudaMemsetAsync(dy1, 0, (size_t) nc * n * 4, s));
+                ergo::gv::q8_act(dx, (size_t) k, nc, k, gxq, gxd, s);
+                ergo::gv::gemv_variant(v, dw1, n, k, gxq, gxd, nc, dy1, (size_t) n, s);
+                CK(cudaStreamSynchronize(s));
+                std::printf("%-24s cols %2d  %-12s %7.3f ms %5.0f GB/s  err %.2e\n", sh.name, nc,
+                            ergo::gv::variant_name(v), t, bytes / 1e6 / t, ref_err(dy1));
             }
-            std::vector<float> y0((size_t) nc * n), y1((size_t) nc * n);
-            CK(cudaMemcpy(y0.data(), dy0, y0.size() * 4, cudaMemcpyDeviceToHost));
-            CK(cudaMemcpy(y1.data(), dy1, y1.size() * 4, cudaMemcpyDeviceToHost));
-            double e_old = 0, e_new = 0, norm = 0;
-            for (int c = 0; c < nc; ++c)
-                for (int r = 0; r < RR; ++r) {
-                    double ref = 0;
-                    for (int b = 0; b < nb; ++b) {
-                        const uint8_t* p = &hw[(size_t) r * rb + (size_t) b * 34];
-                        __half h;
-                        std::memcpy(&h, p, 2);
-                        const double d = (double) __half2float(h);
-                        for (int i = 0; i < 32; ++i)
-                            ref += d * (double) (int8_t) p[2 + i] * (double) hx[(size_t) c * k + (size_t) b * 32 + i];
-                    }
-                    e_old = std::max(e_old, std::fabs(y0[(size_t) c * n + r] - ref));
-                    e_new = std::max(e_new, std::fabs(y1[(size_t) c * n + r] - ref));
-                    norm = std::max(norm, std::fabs(ref));
-                }
-            std::printf("%-22s cols %2d: mv %7.3f ms (%5.0f GB/s)%s | ergo_gv %7.3f ms (%5.0f GB/s)%s | max err / max |y|: "
-                        "%.2e vs %.2e\n",
-                        sh.name, nc, t[0], bytes / 1e6 / t[0], ok[0] ? "" : " FAILED", t[1], bytes / 1e6 / t[1],
-                        ok[1] ? "" : " FAILED", e_old / norm, e_new / norm);
+            for (int v = 0; v < ergo::gv::kRawVariants; ++v) {
+                ergo::gv::q8_act(dx, (size_t) k, nc, k, gxq, gxd, s);
+                const double t = timed([&] {
+                    return ergo::gv::gemv_raw_variant(v, dw0, n, k, gxq, gxd, nc, dy1, (size_t) n, s);
+                });
+                CK(cudaMemsetAsync(dy1, 0, (size_t) nc * n * 4, s));
+                ergo::gv::q8_act(dx, (size_t) k, nc, k, gxq, gxd, s);
+                ergo::gv::gemv_raw_variant(v, dw0, n, k, gxq, gxd, nc, dy1, (size_t) n, s);
+                CK(cudaStreamSynchronize(s));
+                std::printf("%-24s cols %2d  %-12s %7.3f ms %5.0f GB/s  err %.2e\n", sh.name, nc,
+                            ergo::gv::raw_variant_name(v), t, bytes / 1e6 / t, ref_err(dy1));
+            }
+            const double tq = timed([&] {
+                ergo::gv::q8_act(dx, (size_t) k, nc, k, gxq, gxd, s);
+                return true;
+            });
+            std::printf("%-24s cols %2d  %-12s %7.3f ms\n", sh.name, nc, "q8_act", tq);
         }
         CK(cudaFree(dw0));
         CK(cudaFree(dw1));
