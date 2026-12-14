@@ -21,6 +21,7 @@
 #include <cuda_runtime.h>
 
 #include <algorithm>
+#include <array>
 #include <fcntl.h>
 #include <unistd.h>
 #include <atomic>
@@ -582,6 +583,7 @@ struct Model::Impl {
         const double t0 = now();
         o = opt;
         // (v1: the prompt path for every forward, one conversation; the rest of maya-mm3's machinery not here)
+        if (const char* gp = ::mm3::env("ERGO_PROF"); gp != nullptr && std::atoi(gp) != 0) gprof = true;
         if (o.fast_decode)
             info.push_back("NOTE: fast decode: a one-token forward's routed experts on the decode kernels, one routing wait a "
                            "layer (--no-fast-decode: the prompt path)");
@@ -1359,6 +1361,7 @@ struct Model::Impl {
         ek::relu2(d.g, (size_t) g.ff_shared, d.g, d.h16, d.s);
         if (!matmul(l.sd, d.g, d.h16, 1, d.sh, d, err)) return false;
         k::rms(d.sh, l.psn, 1, g.dim, g.eps, d.sh, nullptr, d.s);
+        gmark(li, 2, d.s);
         const double ts = now();
         CK(cudaStreamSynchronize(d.s2));
         st.t_sync += now() - ts;
@@ -1425,6 +1428,7 @@ struct Model::Impl {
         a.n_ff = g.ff;
         a.limit = -1.0f;   // (relu(u)^2: the gate role reads up)
         gg::moe_rows(a, d.xn, d.y, d.s);
+        gmark(li, 3, d.s);
         if (!cpu_i.empty()) {   // the CPU lane's rows while the GPU runs the others'
             const double tl = now();
             cpu_token(l, top, cpu_i);
@@ -1481,6 +1485,7 @@ struct Model::Impl {
         Layer& l = L[(size_t) li];
         Dev& d = D[(size_t) l.dev];
         const int nq = g.n_head * g.hd, nk = g.n_kv * g.hd;
+        gmark(li, 0, d.s);
         // attention
         k::rms(d.h, l.an, T, g.dim, g.eps, d.xn, d.xn16, d.s);
         if (!matmul(l.q, d.xn, d.xn16, T, d.q, d, err) || !matmul(l.k, d.xn, d.xn16, T, d.k, d, err) ||
@@ -1494,12 +1499,15 @@ struct Model::Impl {
         if (!matmul(l.o, d.att, d.att16, T, d.ao, d, err)) return false;
         ek::post_residual(d.ao, l.pan, l.ars, T, g.dim, g.eps, d.h, d.s);   // h = rms(o) w + h rs (ffn_inp)
         (void) nk;
+        gmark(li, 1, d.s);
         // FFN
         k::rms(d.h, l.fn, T, g.dim, g.eps, d.xn, d.xn16, d.s);
         if (!l.moe) {
             if (!matmul(l.up, d.xn, d.xn16, T, d.g, d, err)) return false;
             ek::relu2(d.g, (size_t) T * g.ff_dense, d.g, d.h16, d.s);
             if (!matmul(l.down, d.g, d.h16, T, d.ao, d, err)) return false;
+            gmark(li, 2, d.s);
+            gmark(li, 3, d.s);
         } else if (T == 1 && o.fast_decode) {
             if (!moe_token(l, d, li, err)) return false;
         } else {
@@ -1543,6 +1551,7 @@ struct Model::Impl {
             k::moe_combine(nullptr, d.y, d.invrow, d.w, d.sh, T, g.k_exp, g.dim, g.scale, d.ao, d.s);
         }
         ek::post_residual(d.ao, l.pfn, l.frs, T, g.dim, g.eps, d.h, d.s);   // h = rms(ffn) w + h rs
+        gmark(li, 4, d.s);
         return true;
     }
 
@@ -1572,7 +1581,12 @@ struct Model::Impl {
 
     bool chunk(const int* ids, int T, int pos0, int want, float* logits, std::string& err) {
         const double tc0 = now();
+        const bool gp_cfg = gprof;
+        if (gprof && T == 1 && gev.empty()) gprof_init();
+        gprof = gp_cfg && T == 1;
         const bool ok = chunk_(ids, T, pos0, want, logits, err);
+        if (ok && gprof) gprof_collect();
+        gprof = gp_cfg;
         if (ok && T == 1) {   // (the decode's timing: every 32 tokens on stderr)
             st.t_token += now() - tc0;
             if (++tok1 % 32 == 0) {
@@ -1583,6 +1597,17 @@ struct Model::Impl {
                              tok1, 1e3 * (st.t_token - p_tok) / n, 1e3 * (st.t_sync - p_sync) / n,
                              1e3 * (st.t_lane - p_lane) / n, (double) (st.cpu_experts - p_cpu) / n,
                              o.fast_decode ? "on" : "off");
+                if (!gev.empty()) {
+                    double dsec[6];
+                    for (int k = 0; k < 6; ++k) {
+                        dsec[k] = (g_sec[k] - g_prev[k]) / n;
+                        g_prev[k] = g_sec[k];
+                    }
+                    std::fprintf(stderr,
+                                 "ergo decode GPU ms/token: attention %.1f, shared %.1f, routing wait+plan+experts %.1f, "
+                                 "CPU wait+combine %.1f, same-GPU gaps %.1f, head %.1f\n",
+                                 dsec[0], dsec[1], dsec[2], dsec[3], dsec[4], dsec[5]);
+                }
                 p_tok = st.t_token;
                 p_sync = st.t_sync;
                 p_lane = st.t_lane;
@@ -1592,8 +1617,42 @@ struct Model::Impl {
         return ok;
     }
     long long tok1 = 0;
+    // MAYA_ERGO_PROF=1: the decode's GPU time by section (events on the main stream, a layer's: start, after the
+    // attention, after the shared expert, after the routed experts' kernels, end), summed over the layers and tokens
+    bool gprof = false;
+    std::vector<std::array<cudaEvent_t, 5>> gev;   // [layer]
+    double g_sec[6] = {0, 0, 0, 0, 0, 0}, g_prev[6] = {0, 0, 0, 0, 0, 0};   // attn, shared, wait+plan+experts, cpu+combine, between, head
+    cudaEvent_t head0 = nullptr, head1 = nullptr;
+    void gmark(int li, int k, cudaStream_t s) {
+        if (gprof) cudaEventRecord(gev[(size_t) li][(size_t) k], s);
+    }
     double p_tok = 0, p_sync = 0, p_lane = 0;
     long p_cpu = 0;
+
+    void gprof_init() {
+        gev.resize(L.size());
+        for (size_t li = 0; li < L.size(); ++li) {
+            cudaSetDevice((D[(size_t) L[li].dev].id));
+            for (auto& e : gev[li]) cudaEventCreate((&e));
+        }
+        cudaSetDevice((D[(size_t) head_dev].id));
+        cudaEventCreate((&head0));
+        cudaEventCreate((&head1));
+    }
+    void gprof_collect() {   // (after the chunk's syncs)
+        for (size_t li = 0; li < L.size(); ++li) {
+            auto& e = gev[li];
+            float ms = 0;
+            for (int k = 0; k < 4; ++k)   // (the dense layer 0: its FFN counted as the shared expert's)
+                if (cudaEventElapsedTime(&ms, e[(size_t) k], e[(size_t) k + 1]) == cudaSuccess) g_sec[k] += ms;
+            if (li + 1 < L.size() && L[li + 1].dev == L[li].dev &&
+                cudaEventElapsedTime(&ms, e[4], gev[li + 1][0]) == cudaSuccess)
+                g_sec[4] += ms;
+        }
+        float ms = 0;
+        if (cudaEventElapsedTime(&ms, head0, head1) == cudaSuccess) g_sec[5] += ms;
+        cudaGetLastError();
+    }
 
     bool chunk_(const int* ids, int T, int pos0, int want, float* logits, std::string& err) {
         ++fwd;
@@ -1644,6 +1703,7 @@ struct Model::Impl {
             if (cur != head_dev && !hop(a, hd, (size_t) T * g.dim * 4, err)) return false;
             CK(cudaSetDevice(hd.id));
             const float* last = hd.h + (size_t) (T - want) * g.dim;
+            if (gprof) cudaEventRecord(head0, hd.s);
             k::rms(last, norm1, want, g.dim, g.eps, hd.xn, hd.xn16, hd.s);
             for (int r0 = 0; r0 < want; r0 += kHeadRows) {
                 const int nr = std::min(kHeadRows, want - r0);
@@ -1653,6 +1713,7 @@ struct Model::Impl {
                 CK(cudaStreamSynchronize(hd.s));
                 std::memcpy(logits + (size_t) r0 * g.vocab, hd.lg_h, (size_t) nr * g.vocab * 4);
             }
+            if (gprof) cudaEventRecord(head1, hd.s);
         }
         for (Dev& d : D) {
             CK(cudaSetDevice(d.id));
