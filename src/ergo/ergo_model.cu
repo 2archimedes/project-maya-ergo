@@ -30,12 +30,15 @@
 #include <cstdlib>
 #include <cstring>
 #include <fstream>
+#include <future>
 #include <memory>
 #include <sstream>
 #include <string>
 #include <vector>
 
+#include "../ds4/ds4_gguf_cpu.hpp"
 #include "../mm3/mm3_cands.hpp"
+#include "../mm3/mm3_cpu.hpp"
 #include "../mm3/mm3_env.hpp"
 #include "../mm3/mm3_exl3.hpp"
 #include "../mm3/mm3_gguf.cuh"
@@ -255,6 +258,7 @@ struct Model::Impl {
         double wsum = 0;
         long long vram = 0, slot = 0, pool = 0, file = 0;
         double file_ms = 0, pool_mb = 0;
+        long long cpu = 0;   // (MAYA_ERGO_CPU: computed on the CPU lane)
     };
     std::vector<XStat> xs;   // [layer * n_exp + expert]
     std::vector<std::vector<int>> prio;   // [layer]: experts in placement order (pack priority.txt; else by id)
@@ -323,7 +327,7 @@ struct Model::Impl {
     }
     const Impl& m = *this;
     f << "layer\texpert\tplace\tpicks\tr1\tr2\tr3\tr4\tr5\tr6\tr7\tr8\tw_sum\tw_mean\tvram\tslot_hit\tpool_copy\t"
-         "file_read\tfile_ms\tpool_mb\n";
+         "file_read\tfile_ms\tpool_mb\tcpu\n";
     for (int li = 0; li < m.g.n_layers; ++li) {
         const Layer& l = m.L[(size_t) li];
         if (!l.moe) continue;
@@ -337,7 +341,7 @@ struct Model::Impl {
             f << li << '\t' << e << '\t' << place << '\t' << n;
             for (long long r : x.rank) f << '\t' << r;
             f << '\t' << x.wsum << '\t' << (n ? x.wsum / (double) n : 0.0) << '\t' << x.vram << '\t' << x.slot << '\t'
-              << x.pool << '\t' << x.file << '\t' << x.file_ms << '\t' << x.pool_mb << '\n';
+              << x.pool << '\t' << x.file << '\t' << x.file_ms << '\t' << x.pool_mb << '\t' << x.cpu << '\n';
         }
     }
     if (!f) {
@@ -362,6 +366,15 @@ struct Model::Impl {
     int chunk_run = 0;
     std::vector<std::string> info, vram;
     std::vector<uint8_t*> pool;   // the pinned pool of the experts not in VRAM, in chunks
+    // MAYA_ERGO_CPU=1: a short forward's (at most MAYA_ERGO_CPU_MAX_T tokens, default 4: the decode) pooled experts
+    // computed on the CPU lane from the pinned pool (ggml-cpu's dots, relu^2 between) while the GPU computes the
+    // resident ones - instead of a DMA each into a staging slot.  Threads: --cpu-threads N (N - 1 workers besides the
+    // caller), else one a physical core (CpuLane::auto_workers).  Off by default.
+    std::unique_ptr<CpuLane> lane;
+    std::vector<strata::ds4::gguf::IqCpu> cfmt;   // [layer]
+    int cpu_thr = -2, cpu_max_t = 0;
+    float* cpu_x = nullptr;   // pinned [cpu_max_t][dim]
+    float* cpu_y = nullptr;   // pinned [cpu_max_t * k_exp][dim]
     std::string tkey, tfile;
     size_t up_bytes = 0;
 
@@ -393,6 +406,9 @@ struct Model::Impl {
             cudaSetDevice(D.empty() ? 0 : D[0].id);
             for (uint8_t* c : pool) cudaFreeHost(c);
         }
+        lane.reset();
+        if (cpu_x) cudaFreeHost(cpu_x);
+        if (cpu_y) cudaFreeHost(cpu_y);
     }
 
     template <class T>
@@ -498,6 +514,33 @@ struct Model::Impl {
     // pressure (the mapped copy stalled at 56 GB of a 69-78 GB pool on 94 GB).  Falls back to the mapping on a failure.
     // MAYA_ERGO_LOAD_MMAP=1: the mapping as before
     std::vector<int> lfd;   // the pack's files opened for the load's reads
+    // the CPU lane's format of a layer's experts: iq_cpu_fmt's, without native_fmt's cap on the activation (its pool
+    // buffers, not used here: Ergo's 8192-wide x is 9344 bytes as Q8_K) - the IQ types' activations are Q8_K
+    bool cpu_fmt(const Layer& l, strata::ds4::gguf::IqCpu& f, std::string& e2) const {
+        namespace dg = strata::ds4::gguf;
+        constexpr int kQ8K = 15;           // GGML_TYPE_Q8_K
+        constexpr size_t kQ8KBlock = 292;  // 256 values: d (f32), qs[256] (int8), bsums[16] (int16)
+        f.tg = l.lay.gg_type[1];
+        f.td = l.lay.gg_type[2];
+        f.n_embd = g.dim;
+        f.n_ff = g.ff;
+        f.gu_act = dg::iq_cpu_act_type(f.tg);
+        f.d_act = dg::iq_cpu_act_type(f.td);
+        if (f.gu_act != kQ8K || f.d_act != kQ8K || g.dim % 256 || g.ff % 256) {
+            e2 = "types " + std::to_string(f.tg) + "/" + std::to_string(f.td) + ": activation types " +
+                 std::to_string(f.gu_act) + "/" + std::to_string(f.d_act) + " (only Q8_K ones here)";
+            return false;
+        }
+        f.gu_row = l.up_bytes / (size_t) g.ff;
+        f.d_row = l.down_bytes / (size_t) g.dim;
+        f.act_bytes = (size_t) g.dim / 256 * kQ8KBlock;
+        f.h_bytes = (size_t) g.ff / 256 * kQ8KBlock;
+        return true;
+    }
+    void drop_file_pages() const {   // the model's files out of the page cache (POSIX_FADV_DONTNEED, whole files)
+        for (int f : lfd)
+            if (f >= 0) (void) ::posix_fadvise(f, 0, 0, POSIX_FADV_DONTNEED);
+    }
     void open_load_files() {
         if (const char* v = ::mm3::env("ERGO_LOAD_MMAP"); v != nullptr && std::atoi(v) != 0) return;
         for (const std::string& f : pk.files) lfd.push_back(::open((pk.model_dir + "/" + f).c_str(), O_RDONLY | O_CLOEXEC));
@@ -536,6 +579,7 @@ struct Model::Impl {
         if (o.dspark) info.push_back("NOTE: maya-ergo v1: no DSpark draft");
         o.dspark = false;
         o.vision = false;
+        cpu_thr = o.cpu_threads;   // (MAYA_ERGO_CPU's lane)
         o.cpu_threads = -1;
         o.seqs = 1;
         o.kv_resident = 0;
@@ -889,14 +933,26 @@ struct Model::Impl {
             const char* cg = ::mm3::env("ERGO_POOL_CHUNK_GB");
             const size_t chunk = (size_t) (std::max(0.25, cg != nullptr ? std::atof(cg) : 4.0) * (1u << 30));
             size_t got = 0, ng = 0;
+            bool dropped = false;
+            drop_file_pages();   // (the load's reads cached: the pool's pages come from free RAM)
             while (ng < nw) {
                 size_t j = ng, bytes = 0;
                 while (j < nw && (j == ng || bytes + L[(size_t) cand[j].first].blob <= chunk))
                     bytes += L[(size_t) cand[j++].first].blob;
                 uint8_t* c = nullptr;
                 if (cudaHostAlloc((void**) &c, bytes, cudaHostAllocPortable) != cudaSuccess) {
+                    // pinning takes free pages, it does not reclaim the page cache: the model's pages let go, once
                     cudaGetLastError();
-                    break;
+                    c = nullptr;
+                    if (!dropped) {
+                        drop_file_pages();
+                        dropped = true;
+                        if (cudaHostAlloc((void**) &c, bytes, cudaHostAllocPortable) != cudaSuccess) {
+                            cudaGetLastError();
+                            c = nullptr;
+                        }
+                    }
+                    if (c == nullptr) break;
                 }
                 pool.push_back(c);
                 for (size_t off = 0; ng < j; ++ng) {
@@ -936,6 +992,33 @@ struct Model::Impl {
                                " s; RAM available " + std::to_string((long long) (avail / (1u << 30))) + " GB, headroom " +
                                std::to_string((long long) (head / (1u << 30))) + " GB)" +
                                (nw < cand.size() ? ", the rest from the model's files" : ""));
+            }
+        }
+        if (const char* ce = ::mm3::env("ERGO_CPU"); ce != nullptr && std::atoi(ce) != 0) {
+            if (pool.empty()) {
+                info.push_back("NOTE: MAYA_ERGO_CPU: no pinned pool - the CPU lane is off");
+            } else {
+                bool ok = true;
+                cfmt.assign(L.size(), {});
+                for (size_t li = 0; li < L.size() && ok; ++li) {
+                    if (!L[li].moe) continue;
+                    std::string e2;
+                    if (!cpu_fmt(L[li], cfmt[li], e2)) {
+                        info.push_back("NOTE: MAYA_ERGO_CPU: layer " + std::to_string(li) + ": " + e2 +
+                                       " - the CPU lane is off");
+                        ok = false;
+                    }
+                }
+                if (ok) {
+                    const char* mt = ::mm3::env("ERGO_CPU_MAX_T");
+                    cpu_max_t = std::max(1, mt != nullptr ? std::atoi(mt) : 4);
+                    const int workers = cpu_thr > 0 ? cpu_thr - 1 : CpuLane::auto_workers();
+                    lane = std::make_unique<CpuLane>(workers, g.dim, g.ff, 0.0f, 0.0f);
+                    CK(cudaMallocHost(&cpu_x, (size_t) cpu_max_t * g.dim * sizeof(float)));
+                    CK(cudaMallocHost(&cpu_y, (size_t) cpu_max_t * g.k_exp * g.dim * sizeof(float)));
+                    info.push_back("CPU lane: the pooled experts of a forward of at most " + std::to_string(cpu_max_t) +
+                                   " tokens on " + std::to_string(lane->threads()) + " threads (MAYA_ERGO_CPU)");
+                }
             }
         }
         // (the files stay open: stage() reads the experts outside VRAM and the pool with pread)
@@ -1037,6 +1120,12 @@ struct Model::Impl {
         std::vector<int> staged;
         for (int e = 0; e < g.n_exp; ++e)
             if (!rows_of[(size_t) e].empty() && l.res_slot[(size_t) e] < 0) staged.push_back(e);
+        std::vector<int> cpu_ex;   // (the pooled ones of a short forward, MAYA_ERGO_CPU)
+        if (lane && T <= cpu_max_t && !l.host_blob.empty()) {
+            std::vector<int> rest;
+            for (int e : staged) (l.host_blob[(size_t) e] != nullptr ? cpu_ex : rest).push_back(e);
+            staged.swap(rest);
+        }
         struct Pass {
             const uint8_t* wbase;
             size_t stride;
@@ -1044,6 +1133,7 @@ struct Model::Impl {
             int row0 = 0, rows = 0, max_rows = 0;
             std::vector<int> bounds;
             bool staged = false;
+            bool cpu = false;   // (MAYA_ERGO_CPU: the CPU lane's experts, rows filled from the host)
         };
         std::vector<Pass> passes;
         if (!l.res_ids.empty()) passes.push_back({l.res_base, l.blob, l.res_ids});
@@ -1068,6 +1158,11 @@ struct Model::Impl {
             p.staged = true;
             passes.push_back(std::move(p));
         }
+        if (!cpu_ex.empty()) {
+            Pass p{nullptr, 0, cpu_ex};
+            p.cpu = true;
+            passes.push_back(std::move(p));
+        }
         std::vector<int> rowidx, invrow((size_t) T * K, -1);
         rowidx.reserve((size_t) T * K);
         for (Pass& p : passes) {
@@ -1090,8 +1185,19 @@ struct Model::Impl {
         }
         CK(cudaMemcpyAsync(d.rowidx, rowidx.data(), rowidx.size() * 4, cudaMemcpyHostToDevice, d.s));
         CK(cudaMemcpyAsync(d.invrow, invrow.data(), invrow.size() * 4, cudaMemcpyHostToDevice, d.s));
+        // the CPU lane's experts while the GPU runs the passes: x to the host, then their rows into cpu_y
+        std::future<void> cf;
+        const Pass* cpp = nullptr;
+        for (const Pass& p : passes)
+            if (p.cpu && p.rows > 0) cpp = &p;
+        if (cpp != nullptr) {
+            CK(cudaMemcpyAsync(cpu_x, d.xn, (size_t) T * g.dim * sizeof(float), cudaMemcpyDeviceToHost, d.s));
+            CK(cudaStreamSynchronize(d.s));
+            for (int e : cpp->slot_expert) ++xstat(lid, e).cpu;
+            cf = std::async(std::launch::async, [&, cpp] { cpu_rows(l, *cpp, rows_of, invrow, K); });
+        }
         for (const Pass& p : passes) {
-            if (p.rows == 0) continue;
+            if (p.rows == 0 || p.cpu) continue;
             if (p.staged) {
                 for (int s = 0; s < d.n_slots; ++s) {
                     const int e = p.slot_expert[(size_t) s];
@@ -1123,7 +1229,92 @@ struct Model::Impl {
             x3::set_down(sa, d.h16, g.ff, d.y + (size_t) p.row0 * g.dim, g.dim, d.s);
             CK(cudaStreamSynchronize(d.s));   // (the next pass rewrites the bounds and h16)
         }
+        if (cf.valid()) {
+            cf.get();
+            CK(cudaMemcpyAsync(d.y + (size_t) cpp->row0 * g.dim, cpu_y, (size_t) cpp->rows * g.dim * sizeof(float),
+                               cudaMemcpyHostToDevice, d.s));
+            CK(cudaStreamSynchronize(d.s));   // (cpu_y is the next layer's)
+        }
         return true;
+    }
+
+    // the CPU lane's rows of a CPU pass: each (expert, token) entry's relu^2(x Wup) Wdown (the raw rows the GPU passes
+    // write; expert_norm and the weights follow on the GPU) into cpu_y at its row - x from cpu_x, the weights from the
+    // pinned pool (up at 0, down at the layout's trellis[2])
+    template <class PassT>
+    void cpu_rows(const Layer& l, const PassT& p, const std::vector<std::vector<int>>& rows_of,
+                  const std::vector<int>& invrow, int K) {
+        namespace dg = strata::ds4::gguf;
+        constexpr int kRows = 64, kMaxN = 8;
+        const dg::IqCpu& f = cfmt[(size_t) (&l - L.data())];
+        const int dim = g.dim, ff = g.ff;
+        struct Ent {
+            int e, t, row;
+        };
+        struct Chunk {
+            int e, j0, n;
+        };
+        std::vector<Ent> ent;
+        std::vector<Chunk> ch;
+        std::vector<char> used;
+        for (int e : p.slot_expert) {
+            if (e < 0) continue;
+            const std::vector<int>& rs = rows_of[(size_t) e];
+            for (size_t a = 0; a < rs.size(); a += kMaxN) {
+                const int n = (int) std::min<size_t>(kMaxN, rs.size() - a);
+                ch.push_back({e, (int) ent.size(), n});
+                for (int i = 0; i < n; ++i) {
+                    const int en = rs[a + (size_t) i];
+                    ent.push_back({e, en / K, invrow[(size_t) en] - p.row0});
+                }
+            }
+        }
+        const int N = (int) ent.size(), C = (int) ch.size();
+        if (N == 0) return;
+        int T = 0;
+        for (const Ent& x : ent) T = std::max(T, x.t + 1);
+        std::vector<uint8_t> xq((size_t) T * f.act_bytes), hq((size_t) N * f.h_bytes);
+        std::vector<float> u((size_t) N * ff);
+        used.assign((size_t) T, 0);
+        for (const Ent& x : ent) used[(size_t) x.t] = 1;
+        lane->parallel_for(T, [&](int t) {
+            if (used[(size_t) t]) dg::iq_cpu_quant(f.gu_act, cpu_x + (size_t) t * dim, dim, xq.data() + (size_t) t * f.act_bytes);
+        });
+        const int GB = (ff + kRows - 1) / kRows, DB = (dim + kRows - 1) / kRows;
+        lane->parallel_for(C * GB, [&](int j) {
+            const Chunk& c = ch[(size_t) (j / GB)];
+            const int b = j % GB;
+            const void* ap[kMaxN];
+            float* op[kMaxN];
+            for (int i = 0; i < c.n; ++i) {
+                const Ent& x = ent[(size_t) (c.j0 + i)];
+                ap[i] = xq.data() + (size_t) x.t * f.act_bytes;
+                op[i] = u.data() + (size_t) (c.j0 + i) * ff;
+            }
+            dg::iq_cpu_rows(l.lay.gg_type[1], l.host_blob[(size_t) c.e], f.gu_row, dim, ap, c.n, op, b * kRows,
+                            std::min(ff, (b + 1) * kRows));
+        });
+        lane->parallel_for(N, [&](int j) {
+            float* h = u.data() + (size_t) j * ff;
+            for (int i = 0; i < ff; ++i) {
+                const float r = h[i] > 0.0f ? h[i] : 0.0f;
+                h[i] = r * r;
+            }
+            dg::iq_cpu_quant(f.d_act, h, ff, hq.data() + (size_t) j * f.h_bytes);
+        });
+        lane->parallel_for(C * DB, [&](int j) {
+            const Chunk& c = ch[(size_t) (j / DB)];
+            const int b = j % DB;
+            const void* hp[kMaxN];
+            float* op[kMaxN];
+            for (int i = 0; i < c.n; ++i) {
+                const Ent& x = ent[(size_t) (c.j0 + i)];
+                hp[i] = hq.data() + (size_t) (c.j0 + i) * f.h_bytes;
+                op[i] = cpu_y + (size_t) x.row * dim;
+            }
+            dg::iq_cpu_rows(l.lay.gg_type[2], l.host_blob[(size_t) c.e] + l.lay.trellis[2], f.d_row, ff, hp, c.n, op,
+                            b * kRows, std::min(dim, (b + 1) * kRows));
+        });
     }
 
     bool layer(int li, int T, std::string& err) {
