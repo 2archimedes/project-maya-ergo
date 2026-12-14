@@ -1,4 +1,3 @@
-#include <cctype>
 // src/ergo/ergo_model.cu - maya-ergo's model: Amazon Ergo (llama.cpp's `ergo` GGUF, tools/ergo/pack_gguf.py) behind
 // maya-mm3's Model interface (src/mm3/mm3_model.hpp), so mm3_main.cpp - the engine protocol, --serve, the test modes -
 // runs it as it is.
@@ -362,9 +361,7 @@ struct Model::Impl {
     int last_done = 0;
     int chunk_run = 0;
     std::vector<std::string> info, vram;
-    uint8_t* pool = nullptr;   // the pinned pool of the experts not in VRAM
-    uint8_t* pool2 = nullptr;  // (MAYA_ERGO_POOL_NUMA: the pool's part pinned on another NUMA node, through pool2_dev)
-    int pool2_dev = -1;
+    std::vector<uint8_t*> pool;   // the pinned pool of the experts not in VRAM, in chunks
     std::string tkey, tfile;
     size_t up_bytes = 0;
 
@@ -392,13 +389,9 @@ struct Model::Impl {
             if (d.hop) cudaEventDestroy(d.hop);
             if (d.s) cudaStreamDestroy(d.s);
         }
-        if (pool) {
+        if (!pool.empty()) {
             cudaSetDevice(D.empty() ? 0 : D[0].id);
-            cudaFreeHost(pool);
-        }
-        if (pool2) {
-            cudaSetDevice(pool2_dev);
-            cudaFreeHost(pool2);
+            for (uint8_t* c : pool) cudaFreeHost(c);
         }
     }
 
@@ -887,115 +880,62 @@ struct Model::Impl {
                 if ((double) (want + b) > budget) break;
                 want += b;
             }
+            // pinned in chunks (MAYA_ERGO_POOL_CHUNK_GB, default 4): one pinned allocation is capped near the RAM of
+            // one NUMA node (gpubox: ~65 of 96 GB), chunks are not - the kernel fills the first node, then the next;
+            // the pool ends where a chunk is refused
             CK(cudaSetDevice(D[0].id));
-            // MAYA_ERGO_POOL_NUMA=1: pinned memory comes from the NUMA node of the GPU current at the allocation (on a
-            // two-socket box the first GPU's node caps the pool, 64 of 96 GB here) - the largest part pinnable there
-            // (2 GB steps), the rest through a GPU of another node
-            size_t want2 = 0, nw2 = 0;
-            if (::mm3::env("ERGO_POOL_NUMA") != nullptr && std::atoi(::mm3::env("ERGO_POOL_NUMA")) != 0) {
-                auto node_of = [](int dev) {
-                    char pci[64];
-                    if (cudaDeviceGetPCIBusId(pci, sizeof pci, dev) != cudaSuccess) return -1;
-                    std::string q(pci);
-                    for (char& c : q) c = (char) std::tolower((unsigned char) c);
-                    std::ifstream nf("/sys/bus/pci/devices/" + q + "/numa_node");
-                    int n = -1;
-                    nf >> n;
-                    return n;
-                };
-                const int n0 = node_of(D[0].id);
-                for (const Dev& d : D) {
-                    const int n = node_of(d.id);
-                    if (n >= 0 && n != n0) {
-                        pool2_dev = d.id;
-                        break;
-                    }
-                }
-                if (pool2_dev >= 0) {
-                    const size_t gb2 = (size_t) 2 << 30;
-                    size_t a = want, na = nw;
-                    while (a > 0 && cudaHostAlloc((void**) &pool, a, cudaHostAllocPortable) != cudaSuccess) {
-                        pool = nullptr;
-                        cudaGetLastError();
-                        const size_t next = a > gb2 ? a - gb2 : 0;
-                        while (na > 0 && a > next) a -= L[(size_t) cand[--na].first].blob;
-                    }
-                    size_t b = pool != nullptr ? want - a : 0, nb = pool != nullptr ? nw - na : 0;
-                    CK(cudaSetDevice(pool2_dev));
-                    while (b > 0 && cudaHostAlloc((void**) &pool2, b, cudaHostAllocPortable) != cudaSuccess) {
-                        pool2 = nullptr;
-                        cudaGetLastError();
-                        const size_t next = b > gb2 ? b - gb2 : 0;
-                        while (nb > 0 && b > next) {
-                            --nb;
-                            b -= L[(size_t) cand[na + nb].first].blob;
-                        }
-                    }
-                    CK(cudaSetDevice(D[0].id));
-                    if (pool2 == nullptr) b = nb = 0;
-                    want = a;
-                    nw = na;
-                    want2 = b;
-                    nw2 = nb;
-                }
-            }
-            while (pool2_dev < 0 && want > 0 && cudaHostAlloc((void**) &pool, want, cudaHostAllocPortable) != cudaSuccess) {
-                pool = nullptr;
-                cudaGetLastError();
-                const size_t step = std::max(want / 16, (size_t) 2 << 30);   // (2 GB or a sixteenth less a try)
-                const size_t next = want > step ? want - step : 0;
-                if (next < total / 8) {
-                    want = 0;
+            for (Layer& l : L)
+                if (l.moe) l.host_blob.assign((size_t) g.n_exp, nullptr);
+            const char* cg = ::mm3::env("ERGO_POOL_CHUNK_GB");
+            const size_t chunk = (size_t) (std::max(0.25, cg != nullptr ? std::atof(cg) : 4.0) * (1u << 30));
+            size_t got = 0, ng = 0;
+            while (ng < nw) {
+                size_t j = ng, bytes = 0;
+                while (j < nw && (j == ng || bytes + L[(size_t) cand[j].first].blob <= chunk))
+                    bytes += L[(size_t) cand[j++].first].blob;
+                uint8_t* c = nullptr;
+                if (cudaHostAlloc((void**) &c, bytes, cudaHostAllocPortable) != cudaSuccess) {
+                    cudaGetLastError();
                     break;
                 }
-                while (nw > 0 && want > next) want -= L[(size_t) cand[--nw].first].blob;
+                pool.push_back(c);
+                for (size_t off = 0; ng < j; ++ng) {
+                    Layer& l = L[(size_t) cand[ng].first];
+                    l.host_blob[(size_t) cand[ng].second] = c + off;
+                    off += l.blob;
+                }
+                got += bytes;
             }
-            if (want == 0 || pool == nullptr) {
-                pool = nullptr;
+            nw = ng;
+            want = got;
+            if (want == 0 || pool.empty()) {
+                for (Layer& l : L) l.host_blob.clear();
                 if (total > 0)
                     info.push_back("pinned pool: none - " + std::to_string(total >> 30) + " GB of experts outside VRAM, " +
                                    std::to_string((long long) std::max(0.0, budget / (1u << 30))) +
                                    " GB of RAM to spare: staged from the model's files");
             } else {
                 const double tp = now();
-                for (Layer& l : L)
-                    if (l.moe) l.host_blob.assign((size_t) g.n_exp, nullptr);
-                size_t off = 0;
-                for (size_t i = 0; i < nw; ++i) {
-                    Layer& l = L[(size_t) cand[i].first];
-                    l.host_blob[(size_t) cand[i].second] = pool + off;
-                    off += l.blob;
-                }
-                off = 0;
-                for (size_t i = nw; i < nw + nw2; ++i) {
-                    Layer& l = L[(size_t) cand[i].first];
-                    l.host_blob[(size_t) cand[i].second] = pool2 + off;
-                    off += l.blob;
-                }
-                const size_t nall = nw + nw2;
                 std::atomic<size_t> next{0};
                 std::vector<std::thread> th;
                 const unsigned nt = std::max(1u, std::min(16u, std::thread::hardware_concurrency()));
                 for (unsigned t = 0; t < nt; ++t)
                     th.emplace_back([&] {
-                        for (size_t i; (i = next.fetch_add(1)) < nall;) {
+                        for (size_t i; (i = next.fetch_add(1)) < nw;) {
                             const Layer& l = L[(size_t) cand[i].first];
                             load_copy(l, cand[i].second, l.host_blob[(size_t) cand[i].second]);
                         }
                     });
                 for (auto& t : th) t.join();
-                st.pinned_gb = (double) (want + want2) / (1u << 30);
-                st.pooled = (long) nall;
-                info.push_back("pinned pool: " + std::to_string(nall) + " of the " + std::to_string(cand.size()) +
-                               " experts outside VRAM (" + std::to_string((want + want2) >> 30) +
-                               (pool2 != nullptr ? " = " + std::to_string(want >> 30) + " + " + std::to_string(want2 >> 30) +
-                                                       " on GPU " + std::to_string(pool2_dev) + "'s NUMA node"
-                                                 : std::string()) +
-                               " of " +
-                               std::to_string(total >> 30) + " GB, " + std::to_string((int) (now() - tp)) +
+                st.pinned_gb = (double) want / (1u << 30);
+                st.pooled = (long) nw;
+                info.push_back("pinned pool: " + std::to_string(nw) + " of the " + std::to_string(cand.size()) +
+                               " experts outside VRAM (" + std::to_string(want >> 30) + " of " +
+                               std::to_string(total >> 30) + " GB in " + std::to_string(pool.size()) + " chunks, " +
+                               std::to_string((int) (now() - tp)) +
                                " s; RAM available " + std::to_string((long long) (avail / (1u << 30))) + " GB, headroom " +
                                std::to_string((long long) (head / (1u << 30))) + " GB)" +
-                               (nall < cand.size() ? ", the rest from the model's files" : ""));
+                               (nw < cand.size() ? ", the rest from the model's files" : ""));
             }
         }
         // (the files stay open: stage() reads the experts outside VRAM and the pool with pread)
