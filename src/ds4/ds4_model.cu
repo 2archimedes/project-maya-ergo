@@ -979,6 +979,12 @@ struct Layer {
     // e mx_stride[r] in file mx_file[r] - loaded from there, and read in place (the file's mapping) by the CPU lane
     int mx_file[3] = {-1, -1, -1};
     uint64_t mx_off[3] = {0, 0, 0}, mx_stride[3] = {0, 0, 0};
+    // (a pack of some of the file's experts - pack_gguf.py --experts: expert e is the mx_ix[e]-th after expert 0 in the
+    //  file, the same for its three matrices, ascending; empty: every expert in a row, the e-th)
+    std::vector<int> mx_ix;
+    uint64_t mx_at(int r, int e) const {
+        return mx_off[r] + (uint64_t) (mx_ix.empty() ? e : mx_ix[(size_t) e]) * mx_stride[r];
+    }
 };
 
 struct Src {
@@ -3185,14 +3191,31 @@ struct Model::Impl {
             }
             l.mx_file[r] = t0->file;
             l.mx_off[r] = t0->off;
-            l.mx_stride[r] = l.n_exp > 1 ? t1->off - t0->off : bytes;
+            // the experts in a row: a stride apart, as the file's tensor has them.  Else (a pack of some of them) each a
+            // whole number of matrices after expert 0, ascending, the same ones for gate, up and down
+            l.mx_stride[r] = l.n_exp > 1 && t1->off > t0->off && (t1->off - t0->off) % bytes != 0 ? t1->off - t0->off : bytes;
+            std::vector<int> ix((size_t) l.n_exp, 0);
+            bool row = true;
             for (int e = 0; e < l.n_exp; ++e) {
                 const Tensor* t = pk.get(P + std::to_string(e) + "." + parts[r] + ".weight");
                 if (t == nullptr || t->dtype != t0->dtype || t->bytes != bytes || t->file != l.mx_file[r] ||
-                    t->off != l.mx_off[r] + (uint64_t) e * l.mx_stride[r]) {
+                    t->off < t0->off || (t->off - t0->off) % l.mx_stride[r] != 0 ||
+                    (t->off - t0->off) / l.mx_stride[r] >= 1u << 20) {
                     err = P + std::to_string(e) + "." + parts[r] + ": missing, or not where the layer's others are";
                     return false;
                 }
+                ix[(size_t) e] = (int) ((t->off - t0->off) / l.mx_stride[r]);
+                if (e > 0 && ix[(size_t) e] <= ix[(size_t) e - 1]) {
+                    err = P + std::to_string(e) + "." + parts[r] + ": not after the expert before it in the file";
+                    return false;
+                }
+                row = row && ix[(size_t) e] == e;
+            }
+            if (row) ix.clear();
+            if (r == 0) l.mx_ix = std::move(ix);
+            else if (ix != l.mx_ix) {
+                err = P + "*." + parts[r] + ": not the experts of the layer's gate";
+                return false;
             }
             l.lay.trellis[r] = off;
             l.lay.suh[r] = l.lay.svh[r] = off;
@@ -3237,7 +3260,7 @@ struct Model::Impl {
         if (!l.ram.empty() && l.ram[(size_t) e] >= 0)   // (a copy with NH > 1: part 0's rows only - whole: read_mx)
             return copy_mode ? ram_part[(size_t) l.ram[(size_t) e]][0] + cp_lay[(size_t) l.il][(size_t) r]
                              : ram_slots[(size_t) l.ram[(size_t) e]] + l.lay.trellis[r];
-        return pk.at(l.mx_file[r], l.mx_off[r] + (uint64_t) e * l.mx_stride[r]);
+        return pk.at(l.mx_file[r], l.mx_at(r, e));
     }
     size_t mx_part_bytes(const Layer& l, int r) const {   // (its type's)
         return r < 2 ? (size_t) g.ff * gg::type_row_bytes(gg::expert_type(l.lay, r), g.dim)
@@ -3285,7 +3308,7 @@ struct Model::Impl {
     }
     bool read_mx_file(const Layer& l, int e, uint8_t* blob, bool cached = false) const {   // (the movers: never a slot that may change; cached: through the page cache)
         for (int r = 0; r < 3; ++r) {
-            const uint64_t off = l.mx_off[r] + (uint64_t) e * l.mx_stride[r];
+            const uint64_t off = l.mx_at(r, e);
             if (!(cached ? os::pread_full(pk.fds[(size_t) l.mx_file[r]], blob + l.lay.trellis[r], mx_part_bytes(l, r), off)
                          : pk.read_at(l.mx_file[r], off, mx_part_bytes(l, r), blob + l.lay.trellis[r])))
                 return false;
@@ -3334,11 +3357,11 @@ struct Model::Impl {
             //  the experts in place a pair's prompts took ~1.5x the time)
             for (int r = 0; r < 2; ++r) {
                 const size_t gr = mx_row_b(l, r);
-                if (!pk.read_at(l.mx_file[r], l.mx_off[r] + (uint64_t) e * l.mx_stride[r] + (uint64_t) x.ff0 * gr,
+                if (!pk.read_at(l.mx_file[r], l.mx_at(r, e) + (uint64_t) x.ff0 * gr,
                                 (uint64_t) x.ffn * gr, dst + x.hlay.trellis[r]))
                     return false;
             }
-            if (!pk.read_at(l.mx_file[2], l.mx_off[2] + (uint64_t) e * l.mx_stride[2], mx_part_bytes(l, 2),
+            if (!pk.read_at(l.mx_file[2], l.mx_at(2, e), mx_part_bytes(l, 2),
                             dst + l.lay.trellis[2]))
                 return false;
             for (size_t row = 0; row < (size_t) g.dim; ++row)
@@ -5983,7 +6006,7 @@ struct Model::Impl {
                     if (l0.lay.fmt == gg::kFmtMXFP4) {
                         if (copy_mode && l0.ram[(size_t) e] >= 0) continue;   // (in RAM: nothing to read)
                         for (int r = 0; r < 3; ++r)
-                            os::advise(pk.fds[(size_t) l0.mx_file[r]], (l0.mx_off[r] + (uint64_t) e * l0.mx_stride[r]), mx_part_bytes(l0, r), true);
+                            os::advise(pk.fds[(size_t) l0.mx_file[r]], (l0.mx_at(r, e)), mx_part_bytes(l0, r), true);
                         nb += (double) l0.blob;
                         continue;
                     }
@@ -6214,7 +6237,7 @@ struct Model::Impl {
     bool flow_helper_same(const Layer& l, const Chunk::Item& it, std::string& err) {
         std::vector<uint8_t> f;
         for (int r = 0; r < 3; ++r) {
-            const uint64_t off = l.mx_off[r] + (uint64_t) it.e * l.mx_stride[r] + mx_read_off(l, it.mi, r);
+            const uint64_t off = l.mx_at(r, it.e) + mx_read_off(l, it.mi, r);
             const size_t n = mx_read_len(l, it.mi, r);
             f.resize(n);
             if (!pk.read_at(l.mx_file[r], off, n, f.data())) {
@@ -6395,7 +6418,7 @@ struct Model::Impl {
         it.stage = (int) (c.n_file++ % (uint64_t) c.S);
         uint8_t* sb = c.stage + (size_t) it.stage * c.stage_stride;
         for (int r = 0; r < 3; ++r) {
-            const uint64_t off = l.mx_off[r] + (uint64_t) e * l.mx_stride[r] + mx_read_off(l, mi, r);
+            const uint64_t off = l.mx_at(r, e) + mx_read_off(l, mi, r);
             it.src[r] = sb + (in_ram || hit || from_helper ? 0 : off % os::kDirectAlign);
             sb += flow_region(r);
         }
@@ -6617,7 +6640,7 @@ struct Model::Impl {
                     const os::fd_t pf = pk.pfds.empty() ? os::kBadFd : pk.pfds[(size_t) l.mx_file[r]];
                     j.fd = pf != os::kBadFd ? pf : pk.fds[(size_t) l.mx_file[r]];
                     j.dfd = pk.dfds.empty() || c.buffered ? os::kBadFd : pk.dfds[(size_t) l.mx_file[r]];
-                    j.off = l.mx_off[r] + (uint64_t) it.e * l.mx_stride[r] + mx_read_off(l, it.mi, r);
+                    j.off = l.mx_at(r, it.e) + mx_read_off(l, it.mi, r);
                     j.len = mx_read_len(l, it.mi, r);
                     j.dst = sb;
                     j.left = &it.left;
@@ -8231,7 +8254,7 @@ struct Model::Impl {
         std::sort(jobs.begin(), jobs.end(), [&](const Job& a, const Job& b) {
             const Layer &la = L[(size_t) a.layer], &lb = L[(size_t) b.layer];
             if (la.mx_file[0] != lb.mx_file[0]) return la.mx_file[0] < lb.mx_file[0];
-            return la.mx_off[0] + (uint64_t) a.e * la.mx_stride[0] < lb.mx_off[0] + (uint64_t) b.e * lb.mx_stride[0];
+            return la.mx_at(0, a.e) < lb.mx_at(0, b.e);
         });
         std::atomic<size_t> next{0};
         std::atomic<bool> failed{false};
@@ -8301,7 +8324,7 @@ struct Model::Impl {
             for (int e = 0; e < l.n_exp; ++e) {
                 if (l.slot[(size_t) e] >= 0 || helper_owned(l, e)) {   // (the helper's: in its pool)
                     for (int r = 0; r < 3; ++r)
-                        os::advise(pk.fds[(size_t) l.mx_file[r]], (l.mx_off[r] + (uint64_t) e * l.mx_stride[r]), mx_part_bytes(l, r), false);
+                        os::advise(pk.fds[(size_t) l.mx_file[r]], (l.mx_at(r, e)), mx_part_bytes(l, r), false);
                 } else {
                     warm.push_back({l.il, e, sum > 0 ? p[e] / sum : 0.0});
                 }
@@ -8370,7 +8393,7 @@ struct Model::Impl {
                         const Layer& l = L[(size_t) warm[i].layer];
                         if (!read_mx_file(l, warm[i].e, ram_slots[i])) rfail.store(true);
                         for (int r = 0; r < 3; ++r)
-                            os::advise(pk.fds[(size_t) l.mx_file[r]], l.mx_off[r] + (uint64_t) warm[i].e * l.mx_stride[r],
+                            os::advise(pk.fds[(size_t) l.mx_file[r]], l.mx_at(r, warm[i].e),
                                        mx_part_bytes(l, r), false);
                     }
                 });
@@ -8438,6 +8461,7 @@ struct Model::Impl {
             if (l.mtp || l.il < 0 || l.il >= g.nl || l.lay.fmt != gg::kFmtMXFP4 || l.packed_host) continue;
             ExpertStore::Geo& gl = geo[(size_t) l.il];
             gl.n_exp = l.n_exp;
+            gl.ix = l.mx_ix;
             for (int r = 0; r < 3; ++r) {
                 gl.file[r] = l.mx_file[r];
                 gl.off[r] = l.mx_off[r];
@@ -8724,7 +8748,7 @@ struct Model::Impl {
         std::sort(jobs.begin(), jobs.end(), [&](const Job& a, const Job& b) {   // (file order: the disk reads ahead)
             const Layer &la = L[(size_t) a.layer], &lb = L[(size_t) b.layer];
             if (la.mx_file[0] != lb.mx_file[0]) return la.mx_file[0] < lb.mx_file[0];
-            return la.mx_off[0] + (uint64_t) a.e * la.mx_stride[0] < lb.mx_off[0] + (uint64_t) b.e * lb.mx_stride[0];
+            return la.mx_at(0, a.e) < lb.mx_at(0, b.e);
         });
         std::atomic<size_t> ji{0};
         std::atomic<bool> bad{false};
@@ -8740,7 +8764,7 @@ struct Model::Impl {
                     for (int r = 0; r < 3; ++r) {
                         const size_t nb = (size_t) (mx_n(r) / NH) * mx_row_b(l, r);
                         for (int X = 0; X < NH; ++X) {
-                            const uint64_t off = l.mx_off[r] + (uint64_t) j.e * l.mx_stride[r] + (uint64_t) X * nb;
+                            const uint64_t off = l.mx_at(r, j.e) + (uint64_t) X * nb;
                             auto* dst = ram_part[(size_t) j.slot][(size_t) X] + cp_lay[(size_t) l.il][(size_t) r];
                             const os::fd_t dfd = (size_t) l.mx_file[r] < pk.dfds.size() ? pk.dfds[(size_t) l.mx_file[r]] : os::kBadFd;
                             if (direct_copy && os::copy_direct(dfd, off, nb, dst, direct_staging)) {
@@ -8761,7 +8785,7 @@ struct Model::Impl {
                             const uint64_t nb = (uint64_t) (mx_n(r) / NH) * mx_row_b(l, r) * NH;
                             hinted += os::release_copied_cache(pk.fds[(size_t) l.mx_file[r]],
                                                               pk.maps[(size_t) l.mx_file[r]].first,
-                                                              l.mx_off[r] + (uint64_t) j.e * l.mx_stride[r], nb);
+                                                              l.mx_at(r, j.e), nb);
                         }
                         cache_hint_bytes.fetch_add(hinted, std::memory_order_relaxed);
                     }
@@ -11776,7 +11800,7 @@ struct Model::Impl {
             const Layer& l = L[(size_t) rs.layer];
             if (read_mx_file(l, rs.in, ram_slots[(size_t) rs.slot])) {
                 for (int r = 0; r < 3; ++r)   // (one copy of it in RAM)
-                    os::advise(pk.fds[(size_t) l.mx_file[r]], l.mx_off[r] + (uint64_t) rs.in * l.mx_stride[r],
+                    os::advise(pk.fds[(size_t) l.mx_file[r]], l.mx_at(r, rs.in),
                                mx_part_bytes(l, r), false);
             } else {
                 rs.in = -1;   // (failed: the slot goes back)
@@ -12418,7 +12442,7 @@ struct Model::Impl {
             for (int r = 0; r < 3 && ok; ++r) {
                 const size_t nb = (size_t) (mx_n(r) / NH) * mx_row_b(l, r);
                 for (int X = 0; X < NH && ok; ++X)
-                    ok = pk.read_at(l.mx_file[r], l.mx_off[r] + (uint64_t) c.in * l.mx_stride[r] + (uint64_t) X * nb, nb,
+                    ok = pk.read_at(l.mx_file[r], l.mx_at(r, c.in) + (uint64_t) X * nb, nb,
                                     ram_part[(size_t) c.slot][(size_t) X] + cp_lay[(size_t) l.il][(size_t) r]);
             }
             c.ok = ok;
@@ -16007,7 +16031,7 @@ struct Model::Impl {
             if (ok && !held && ss >= 0)
                 std::memcpy(stg + l.lay.trellis[r], store->mat_of(ss, r), mx_part_bytes(l, r));
             else if (ok && !held)
-                ok = pk.read_at(l.mx_file[r], l.mx_off[r] + (uint64_t) e * l.mx_stride[r], mx_part_bytes(l, r),
+                ok = pk.read_at(l.mx_file[r], l.mx_at(r, e), mx_part_bytes(l, r),
                                 stg + l.lay.trellis[r]);
             if (!ok && *(volatile unsigned*) &J.pull->bad[i] == 0u) {
                 J.bad.fetch_or(1u << i);
@@ -19464,7 +19488,7 @@ struct Model::Impl {
                     const os::fd_t pf = pk.pfds.empty() ? os::kBadFd : pk.pfds[(size_t) l.mx_file[r]];
                     j.fd = pf != os::kBadFd ? pf : pk.fds[(size_t) l.mx_file[r]];
                     j.dfd = pk.dfds.empty() ? os::kBadFd : pk.dfds[(size_t) l.mx_file[r]];
-                    j.off = l.mx_off[r] + (uint64_t) cold[(size_t) i] * l.mx_stride[r];
+                    j.off = l.mx_at(r, cold[(size_t) i]);
                     j.len = mx_part_bytes(l, r);
                     j.dst = sb;
                     j.left = &left;
@@ -20003,7 +20027,7 @@ struct Model::Impl {
                 if (l.slot[(size_t) e] >= l.pv_n &&
                     !(lc_arena != nullptr && l.nm == 1 && !l.lent_copy.empty() && l.lent_copy[(size_t) e] >= 0))
                     for (int r = 0; r < 3; ++r)   // (DS4_LENT_RAM_GB: one with a RAM copy goes back from it, not read)
-                        rg.push_back({pk.fds[(size_t) l.mx_file[r]], l.mx_off[r] + (uint64_t) e * l.mx_stride[r],
+                        rg.push_back({pk.fds[(size_t) l.mx_file[r]], l.mx_at(r, e),
                                       (uint64_t) mx_part_bytes(l, r)});
         }
         uint64_t total = 0;
@@ -20286,7 +20310,7 @@ struct Model::Impl {
         std::sort(jobs.begin(), jobs.end(), [&](const Job& a, const Job& b) {
             const Layer &la = L[(size_t) a.layer], &lb = L[(size_t) b.layer];
             if (la.mx_file[0] != lb.mx_file[0]) return la.mx_file[0] < lb.mx_file[0];
-            return la.mx_off[0] + (uint64_t) a.e * la.mx_stride[0] < lb.mx_off[0] + (uint64_t) b.e * lb.mx_stride[0];
+            return la.mx_at(0, a.e) < lb.mx_at(0, b.e);
         });
         const double t0 = now_ms();
         if (rf_bytes == 0)
@@ -20351,7 +20375,7 @@ struct Model::Impl {
                         bad[i] = !read || !ok || !same;   // (a part that differs: to the CPU lane, as a failed read)
                         if (ok && same)   // (one copy of it: in VRAM again)
                             for (int r = 0; r < 3; ++r)
-                                os::advise(pk.fds[(size_t) l.mx_file[r]], l.mx_off[r] + (uint64_t) e * l.mx_stride[r],
+                                os::advise(pk.fds[(size_t) l.mx_file[r]], l.mx_at(r, e),
                                            mx_part_bytes(l, r), false);
                         continue;
                     }
@@ -20373,7 +20397,7 @@ struct Model::Impl {
                     }
                     if (!bad[i])   // (one copy of it: in VRAM again)
                         for (int r = 0; r < 3; ++r)
-                            os::advise(pk.fds[(size_t) l.mx_file[r]], l.mx_off[r] + (uint64_t) e * l.mx_stride[r],
+                            os::advise(pk.fds[(size_t) l.mx_file[r]], l.mx_at(r, e),
                                        mx_part_bytes(l, r), false);
                 }
             });

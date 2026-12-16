@@ -54,6 +54,8 @@ public:
         int n_exp = 0;
         int file[3] = {-1, -1, -1};
         uint64_t off[3] = {0, 0, 0}, stride[3] = {0, 0, 0}, bytes[3] = {0, 0, 0};
+        std::vector<int> ix;   // (some of the file's experts: expert e is the ix[e]-th of them; empty: the e-th)
+        uint64_t at(int r, int e) const { return off[r] + (uint64_t) (ix.empty() ? e : ix[(size_t) e]) * stride[r]; }
     };
     /// the model's files: each one's handle for buffered reads from any thread (os::open_par), its unbuffered one
     /// (os::open_direct; kBadFd: none) and its path (for `unbuffered`)
@@ -187,7 +189,7 @@ public:
     /// where expert e's matrix r lies in its slot: the region's start + its file offset's lead
     uint64_t lead(int layer, int e, int r) const {
         const Geo& g = geo_[(size_t) layer];
-        return (g.off[r] + (uint64_t) e * g.stride[r]) % kAlign;
+        return g.at(r, e) % kAlign;
     }
 
     /// The window's experts es[0..n) of `layer` (distinct): the ones held pinned, the others' reads started as demand
@@ -615,7 +617,7 @@ private:
                 j.e = e;
                 j.r = r;
                 j.file = g.file[r];
-                j.off = g.off[r] + (uint64_t) e * g.stride[r];
+                j.off = g.at(r, e);
                 j.len = g.bytes[r];
                 j.dst = sp.base + tr_[r];
                 j.guess = guess;
