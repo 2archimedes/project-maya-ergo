@@ -2198,6 +2198,7 @@ void Model::bind(int) {}
 bool Model::ablate_loaded() const { return false; }
 void Model::set_ablate(bool) {}
 bool Model::ablating() const { return false; }
+int Model::late_check(bool) { return 0; }   // (Ergo's placement keeps its own reserve)
 bool Model::forward_rows(const int* ids, const int* seq, const int* pos, int R, float* logits_out, std::string& err) {
     for (int r = 0; r < R; ++r) {
         if (seq[r] != 0) {

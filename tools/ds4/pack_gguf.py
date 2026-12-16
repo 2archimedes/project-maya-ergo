@@ -816,6 +816,9 @@ def main() -> int:
         (out / "kept-experts.json").write_text(json.dumps({"experts_per_layer": n_all, "kept_per_layer": n_kept,
                                                            "kept_experts": {str(k): v for k, v in sorted(kept.items())}}))
         print("experts: %d of %d a layer (%s), read from the full model's files" % (n_kept, n_all, a.experts))
+        by = {}   # (the totals printed below: the kept experts)
+        for t in tensors:
+            by[t[1]] = by.get(t[1], 0) + t[4]
     with (out / "ds4.txt").open("w") as f:
         for k, v in geo.items():
             if v is None:
