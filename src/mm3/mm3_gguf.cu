@@ -499,6 +499,57 @@ void moe_down(const x3::MoeArgs& a, const float* h, const float* sh_out, float* 
     check("moe_down");
 }
 
+void moe_rows(const x3::MoeArgs& a, const float* x, float* part, cudaStream_t s) {
+    if (!geometry("moe_rows", a.k, a.n_embd, a.n_ff)) return;
+    Scratch* sc = scratch(s);
+    iq::Args ia;
+    if (sc == nullptr || part == nullptr || !iq_args(a.lay, a.n_embd, a.n_ff, a.limit, ia, "moe_rows")) return;
+    act(x, (size_t) a.n_embd, 1, a.n_embd, sc->xq, sc->xd, s);
+    ia.plan_ptr = a.plan_ptr;
+    ia.h = sc->h;
+    ia.xq = sc->xq;
+    ia.xd = sc->xd;
+    if (!iq::gate_up(ia, a.k, 1, s)) {
+        fail("moe_rows: gate/up not covered");
+        return;
+    }
+    act(sc->h, (size_t) a.n_ff, a.k, a.n_ff, sc->hq, sc->hd, s);
+    ia.part = part;
+    ia.hq = sc->hq;
+    ia.hd = sc->hd;
+    if (!iq::down(ia, a.k, 1, s)) fail("moe_rows: down not covered");
+    check("moe_rows");
+}
+
+bool win_rows(const x3::WinArgs& a, cudaStream_t s) {
+    if (a.T < 1 || a.T > kMaxEnt || a.k != 8 || !geometry("win_rows", a.k, a.n_embd, a.n_ff) || a.h == nullptr ||
+        a.part == nullptr || a.grp_ptr == nullptr) {
+        std::fprintf(stderr, "mm3 gguf win_rows: not covered (T %d)\n", a.T);
+        return false;
+    }
+    Scratch* sc = scratch(s);
+    iq::Args ia;
+    if (sc == nullptr || !iq_args(a.lay, a.n_embd, a.n_ff, a.limit, ia, "win_rows")) return false;
+    ia.grp_ptr = a.grp_ptr;
+    ia.grp_start = a.grp_start;
+    ia.grp_ent = a.grp_ent;
+    ia.n_groups = a.n_groups;
+    ia.h = a.h;
+    ia.part = a.part;
+    ia.xq = sc->xq;
+    ia.xd = sc->xd;
+    ia.hq = sc->hq;
+    ia.hd = sc->hd;
+    const int groups = a.T * a.k;
+    act(a.x, a.x_stride, a.T, a.n_embd, sc->xq, sc->xd, s);
+    const bool ok1 = iq::gate_up(ia, groups, a.T, s);
+    act(a.h, (size_t) a.n_ff, a.T * 8, a.n_ff, sc->hq, sc->hd, s);
+    const bool ok2 = iq::down(ia, groups, a.T, s);
+    check("win_rows");
+    if (!ok1 || !ok2) fail("win_rows: not covered");
+    return ok1 && ok2;
+}
+
 bool win_experts(const x3::WinArgs& a, cudaStream_t s) {
     if (a.T < 1 || a.T > kMaxEnt || !geometry("win_experts", a.k, a.n_embd, a.n_ff) || a.h == nullptr ||
         a.part == nullptr || a.out == nullptr) {

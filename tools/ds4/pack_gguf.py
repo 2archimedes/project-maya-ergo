@@ -28,6 +28,7 @@ IQ4_NL Engram GGUF.
 from __future__ import annotations
 
 import argparse
+import bisect
 import hashlib
 import json
 import os
@@ -460,6 +461,73 @@ def write_tokenizer(out: pathlib.Path, kv: dict, template: str | None):
         (out / "chat_template.jinja").write_text(template, encoding="utf-8")
 
 
+def read_kept(path: str) -> dict:
+    """--experts' file: {layer: ascending expert ids}, as many in every layer."""
+    text = pathlib.Path(path).expanduser().read_text()
+    kept = {}
+    try:
+        if text.lstrip().startswith("{"):
+            j = json.loads(text)
+            kept = {int(k): sorted(int(e) for e in v) for k, v in j.get("kept_experts", j).items()}
+        else:
+            for line in text.splitlines():
+                f = line.split("#")[0].split()
+                if f:
+                    if len(f) != 2 or int(f[0]) in kept:
+                        raise ValueError("line %r" % line[:60])
+                    kept[int(f[0])] = sorted(int(e) for e in f[1].split(","))
+    except (ValueError, TypeError, AttributeError) as e:
+        raise SystemExit("--experts %s: not a kept-experts.json nor \"<layer> e,e,...\" lines (%s)" % (path, e))
+    if not kept or any(len(set(v)) != len(v) or not v or v[0] < 0 for v in kept.values()):
+        raise SystemExit("--experts %s: an empty list, or an expert twice in a layer" % path)
+    counts = sorted({len(v) for v in kept.values()})
+    if len(counts) != 1:
+        raise SystemExit("--experts %s: %d to %d experts a layer - the engine takes as many in every layer" %
+                         (path, counts[0], counts[-1]))
+    return kept
+
+
+def keep_experts(tensors: list, kept: dict, paths: list, n_exp: int, out_bin: pathlib.Path, fi_bin: int) -> list:
+    """The entries of the kept experts alone, numbered in their order (their bytes stay where they are in the model's
+    files); the router's rows (weight and biases) gathered into out_bin, file fi_bin of the pack."""
+    res, seen, size = [], set(), 0
+    with out_bin.open("wb") as o:
+        for t in tensors:
+            name, dt, fi, off, nb, shape = t
+            m = re.match(r"layers\.(\d+)\.ffn\.(?:experts\.(\d+)\.(.+)|gate\.(?:weight|bias|bias_vl))$", name)
+            if not m:
+                res.append(t)
+                continue
+            il = int(m.group(1))
+            if il not in kept:
+                raise SystemExit("--experts: no list for layer %d" % il)
+            ids = kept[il]
+            if ids[-1] >= n_exp:
+                raise SystemExit("--experts: layer %d names expert %d of %d" % (il, ids[-1], n_exp))
+            seen.add(il)
+            if m.group(2) is not None:
+                i = bisect.bisect_left(ids, int(m.group(2)))
+                if i < len(ids) and ids[i] == int(m.group(2)):
+                    res.append(("layers.%d.ffn.experts.%d.%s" % (il, i, m.group(3)), dt, fi, off, nb, shape))
+                continue
+            if shape[0] != n_exp or nb % n_exp:
+                raise SystemExit("%s: %s is not a row an expert" % (name, shape))
+            row = nb // n_exp
+            with open(paths[fi], "rb") as f:
+                f.seek(off)
+                b = f.read(nb)
+            if len(b) != nb:
+                raise SystemExit("%s: its file ends before it" % name)
+            o.write(b"\0" * (-size % 64))
+            size += -size % 64
+            o.write(b"".join(b[e * row:(e + 1) * row] for e in ids))
+            res.append((name, dt, fi_bin, size, row * len(ids), [len(ids)] + list(shape[1:])))
+            size += row * len(ids)
+    if set(kept) != seen:
+        raise SystemExit("--experts: lists for layers the model has not: %s" % sorted(set(kept) - seen))
+    return res
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--model", required=True, help="the directory of the GGUF's shards")
@@ -480,6 +548,9 @@ def main() -> int:
                                     "files")
     ap.add_argument("--dry-run", action="store_true", help="read and check everything, write nothing: what the pack "
                                                            "would hold, by type and file")
+    ap.add_argument("--experts", help="pack only these routed experts of each layer, read from the full model's files: "
+                                      "a kept-experts.json ({\"kept_experts\": {layer: [ids]}}) or a text file of "
+                                      "\"<layer> e,e,...\" lines; as many in every layer (a Coder of the full model)")
     a = ap.parse_args()
     if a.sizes:
         SIZES.update({str(k): int(v) for k, v in json.loads(pathlib.Path(a.sizes).read_text()).items()})
@@ -734,6 +805,17 @@ def main() -> int:
                                                            ", ".join(sorted({t[1] for t in n}))))
         return 0
     out.mkdir(parents=True, exist_ok=True)
+    if a.experts:
+        kept = read_kept(a.experts)
+        n_all, n_kept = int(geo["n_routed_experts"]), len(next(iter(kept.values())))
+        if n_kept < int(geo["num_experts_per_tok"]):
+            raise SystemExit("--experts: %d a layer, a token takes %d" % (n_kept, geo["num_experts_per_tok"]))
+        tensors = keep_experts(tensors, kept, [g.path for g in gs_all], n_all, out / "router.bin", len(files))
+        files.append(os.path.relpath((out / "router.bin").resolve(), model).replace(os.sep, "/"))
+        geo["n_routed_experts"] = n_kept
+        (out / "kept-experts.json").write_text(json.dumps({"experts_per_layer": n_all, "kept_per_layer": n_kept,
+                                                           "kept_experts": {str(k): v for k, v in sorted(kept.items())}}))
+        print("experts: %d of %d a layer (%s), read from the full model's files" % (n_kept, n_all, a.experts))
     with (out / "ds4.txt").open("w") as f:
         for k, v in geo.items():
             if v is None:

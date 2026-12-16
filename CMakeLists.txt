@@ -1792,6 +1792,32 @@ if(MAYA_ENABLE_CUDA OR MAYA_ENABLE_HIP)
         set_tests_properties(hy4_experts_test PROPERTIES TIMEOUT 300)
       endif()
     endif()
+    # maya-ergo: Amazon Ergo (tools/ergo/pack_gguf.py) behind maya-mm3's Model interface - mm3_main.cpp and the mm3
+    # kernels as they are, src/ergo/ergo_model.cu instead of mm3_model.cu
+    add_executable(maya-ergo src/mm3/mm3_main.cpp src/ergo/ergo_model.cu src/ergo/ergo_kernels.cu src/ergo/ergo_gv.cu src/mm3/mm3_kernels.cu
+                             src/mm3/mm3_cpu.cpp src/mm3/mm3_host.cpp ${_mm3_nv_sources} ${_mm3_gguf_sources}
+                             ${_mm3_gguf_cpu_sources})
+    target_include_directories(maya-ergo PRIVATE ${_maya_gpu_include_directories} include src/mm3 third_party/ggml)
+    target_link_libraries(maya-ergo PRIVATE maya_kernels_cpu maya_spec ${_maya_gpu_runtime_target}
+                                            ${_maya_gpu_blas_target})
+    target_compile_definitions(maya-ergo PRIVATE MAYA_DS4_IQ_ONLY)
+    # (the maya-ergo CPU lane on Ergo-sized synthetic experts: thread counts, pinning, NUMA nodes - tools/ergo/cpu_bench.cpp)
+    add_executable(ergo-cpu-bench tools/ergo/cpu_bench.cpp src/ds4/ds4_iq_cpu.cpp src/ds4/ds4_gguf_cpu.cpp)
+    target_include_directories(ergo-cpu-bench PRIVATE include src third_party/ggml)
+    target_link_libraries(ergo-cpu-bench PRIVATE maya_kernels_cpu)
+    target_compile_definitions(ergo-cpu-bench PRIVATE MAYA_DS4_IQ_ONLY)
+    # (the dense Q8_0 GEMVs: maya's mv against ergo_gv's on Ergo's shapes - tools/ergo/gv_bench.cu)
+    set_source_files_properties(tools/ergo/gv_bench.cu PROPERTIES LANGUAGE HIP)
+    add_executable(ergo-gv-bench tools/ergo/gv_bench.cu src/ergo/ergo_gv.cu src/mm3/mm3_exl3.cu ${_mm3_gguf_sources})
+    target_include_directories(ergo-gv-bench PRIVATE ${_maya_gpu_include_directories} include src/mm3 third_party/ggml)
+    target_link_libraries(ergo-gv-bench PRIVATE maya_kernels_cpu ${_maya_gpu_runtime_target} ${_maya_gpu_blas_target})
+    if(MAYA_ENABLE_HIP AND MAYA_HIPBLASLT_AVAILABLE)
+      target_link_libraries(ergo-gv-bench PRIVATE roc::hipblaslt)
+    endif()
+    target_compile_definitions(ergo-gv-bench PRIVATE MAYA_DS4_IQ_ONLY)
+    if(MAYA_ENABLE_HIP AND MAYA_HIPBLASLT_AVAILABLE)
+      target_link_libraries(maya-ergo PRIVATE roc::hipblaslt)
+    endif()
     if(MAYA_BUILD_TESTS)
       # maya-mm3's EXL3 kernels against the scalar CPU reference (random matrices, no model): exl3_test's cases with
       # swigluoai, the Volta / Turing tensor-core tiles and the FP16 GEMM path before sm_80
